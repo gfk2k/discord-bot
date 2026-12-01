@@ -1,0 +1,906 @@
+import os, json, time, random, asyncio, sqlite3, re, io, math
+import datetime as dt
+import discord
+from discord import app_commands
+from discord.ext import tasks
+from aiohttp import web
+
+TOKEN = os.environ.get("DISCORD_TOKEN")
+DB_PATH = os.environ.get("DB_PATH", "bot.db")
+GUILD_ID = os.environ.get("GUILD_ID")  # optional: instant command sync for one server
+GREEN = 0x39FF14
+
+# ---------------------------------------------------------------- database
+db = sqlite3.connect(DB_PATH, check_same_thread=False)
+db.row_factory = sqlite3.Row
+db.executescript("""
+CREATE TABLE IF NOT EXISTS settings(guild INTEGER, key TEXT, value TEXT, PRIMARY KEY(guild,key));
+CREATE TABLE IF NOT EXISTS warns(id INTEGER PRIMARY KEY AUTOINCREMENT, guild INTEGER, user INTEGER, mod INTEGER, reason TEXT, ts INTEGER);
+CREATE TABLE IF NOT EXISTS points(guild INTEGER, user INTEGER, total INTEGER DEFAULT 0, week INTEGER DEFAULT 0, month INTEGER DEFAULT 0,
+  wkey TEXT DEFAULT '', mkey TEXT DEFAULT '', msgs INTEGER DEFAULT 0, color TEXT DEFAULT '', PRIMARY KEY(guild,user));
+CREATE TABLE IF NOT EXISTS shop(id INTEGER PRIMARY KEY AUTOINCREMENT, guild INTEGER, name TEXT, price INTEGER, role INTEGER, descr TEXT);
+CREATE TABLE IF NOT EXISTS locks(guild INTEGER, channel INTEGER, until INTEGER, prev TEXT, PRIMARY KEY(guild,channel));
+CREATE TABLE IF NOT EXISTS jails(guild INTEGER, user INTEGER, roles TEXT, PRIMARY KEY(guild,user));
+CREATE TABLE IF NOT EXISTS giveaways(msg INTEGER PRIMARY KEY, guild INTEGER, channel INTEGER, prize TEXT, winners INTEGER, end_ts INTEGER,
+  role INTEGER, min_level INTEGER DEFAULT 0, min_msgs INTEGER DEFAULT 0, ended INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS entries(msg INTEGER, user INTEGER, PRIMARY KEY(msg,user));
+CREATE TABLE IF NOT EXISTS autoresp(guild INTEGER, trig TEXT, resp TEXT, PRIMARY KEY(guild,trig));
+""")
+db.commit()
+
+
+def get(guild, key, default=None):
+    r = db.execute("SELECT value FROM settings WHERE guild=? AND key=?", (guild, key)).fetchone()
+    return json.loads(r["value"]) if r else default
+
+
+def put(guild, key, value):
+    db.execute("INSERT OR REPLACE INTO settings VALUES(?,?,?)", (guild, key, json.dumps(value)))
+    db.commit()
+
+
+def tr(guild, ar, en):
+    return en if get(guild, "lang", "ar") == "en" else ar
+
+
+def parse_duration(s):
+    """'30m', '2h', '1d', '45s' -> seconds, or None."""
+    if not s:
+        return None
+    m = re.fullmatch(r"\s*(\d+)\s*([smhdSMHD]?)\s*", s)
+    if not m:
+        return None
+    n = int(m.group(1))
+    return n * {"s": 1, "m": 60, "h": 3600, "d": 86400, "": 60}[m.group(2).lower()]
+
+
+def level_of(total):
+    return int(math.sqrt(max(total, 0) / 50))
+
+
+def need_for(level):
+    return level * level * 50
+
+
+def parse_color(s, default=GREEN):
+    try:
+        return int(s.strip().lstrip("#"), 16) if s else default
+    except ValueError:
+        return default
+
+
+def now():
+    return int(time.time())
+
+
+# ---------------------------------------------------------------- bot
+intents = discord.Intents.default()
+intents.members = True
+intents.message_content = True
+
+
+class Bot(discord.Client):
+    def __init__(self):
+        super().__init__(intents=intents)
+        self.tree = app_commands.CommandTree(self)
+        self.cool = {}
+
+    async def setup_hook(self):
+        if GUILD_ID:
+            g = discord.Object(int(GUILD_ID))
+            self.tree.copy_global_to(guild=g)
+            await self.tree.sync(guild=g)
+        else:
+            await self.tree.sync()
+        background.start()
+        port = os.environ.get("PORT")
+        if port:  # lets free web hosts see a healthy service
+            app = web.Application()
+            app.router.add_get("/", lambda r: web.Response(text="ok"))
+            runner = web.AppRunner(app)
+            await runner.setup()
+            await web.TCPSite(runner, "0.0.0.0", int(port)).start()
+
+    async def on_ready(self):
+        print("ready as", self.user)
+
+
+bot = Bot()
+tree = bot.tree
+
+
+def can_act(inter, target):
+    """moderator hierarchy check; returns error text or None"""
+    g = inter.guild
+    if isinstance(target, discord.Member):
+        if target.id == g.owner_id or target == inter.user:
+            return tr(g.id, "مينفعش على الشخص ده.", "You can't do that to this member.")
+        if inter.user.id != g.owner_id and target.top_role >= inter.user.top_role:
+            return tr(g.id, "رتبته أعلى منك أو زيك.", "Their role is equal or higher than yours.")
+        if target.top_role >= g.me.top_role:
+            return tr(g.id, "رتبته أعلى من رتبة البوت.", "Their role is higher than the bot's role.")
+    return None
+
+
+async def send_log(guild, embed):
+    cid = get(guild.id, "log_channel")
+    ch = guild.get_channel(cid) if cid else None
+    if ch:
+        try:
+            await ch.send(embed=embed)
+        except discord.HTTPException:
+            pass
+
+
+def log_embed(title, desc, color=GREEN):
+    return discord.Embed(title=title, description=desc[:4000], color=color, timestamp=discord.utils.utcnow())
+
+
+# ================================================================ MODERATION
+@tree.command(name="ban", description="Ban a member from the server")
+@app_commands.default_permissions(ban_members=True)
+@app_commands.guild_only()
+async def ban(i: discord.Interaction, member: discord.Member, reason: str = None):
+    e = can_act(i, member)
+    if e:
+        return await i.response.send_message(e, ephemeral=True)
+    await member.ban(reason=f"{i.user}: {reason or '-'}")
+    await i.response.send_message(tr(i.guild.id, f"تم حظر {member} ✅", f"Banned {member} ✅"))
+
+
+@tree.command(name="unban", description="Unban a previously banned user")
+@app_commands.default_permissions(ban_members=True)
+@app_commands.guild_only()
+async def unban(i: discord.Interaction, user_id: str):
+    try:
+        await i.guild.unban(discord.Object(int(user_id)))
+        await i.response.send_message(tr(i.guild.id, "تم فك الحظر ✅", "Unbanned ✅"))
+    except (ValueError, discord.NotFound):
+        await i.response.send_message(tr(i.guild.id, "مش لاقيه في المحظورين.", "Not found in the ban list."), ephemeral=True)
+
+
+@tree.command(name="kick", description="Kick a member from the server")
+@app_commands.default_permissions(kick_members=True)
+@app_commands.guild_only()
+async def kick(i: discord.Interaction, member: discord.Member, reason: str = None):
+    e = can_act(i, member)
+    if e:
+        return await i.response.send_message(e, ephemeral=True)
+    await member.kick(reason=f"{i.user}: {reason or '-'}")
+    await i.response.send_message(tr(i.guild.id, f"تم طرد {member} ✅", f"Kicked {member} ✅"))
+
+
+@tree.command(name="mute", description="Mute a member for a specified duration")
+@app_commands.describe(duration="e.g. 10m, 2h, 1d (max 28d)")
+@app_commands.default_permissions(moderate_members=True)
+@app_commands.guild_only()
+async def mute(i: discord.Interaction, member: discord.Member, duration: str = "10m", reason: str = None):
+    e = can_act(i, member)
+    if e:
+        return await i.response.send_message(e, ephemeral=True)
+    secs = parse_duration(duration)
+    if not secs or secs > 28 * 86400:
+        return await i.response.send_message(tr(i.guild.id, "المدة غلط (مثال 30m أو 2h، أقصى 28d).", "Bad duration (e.g. 30m, 2h, max 28d)."), ephemeral=True)
+    await member.timeout(dt.timedelta(seconds=secs), reason=f"{i.user}: {reason or '-'}")
+    await i.response.send_message(tr(i.guild.id, f"تم كتم {member} لمدة {duration} ✅", f"Muted {member} for {duration} ✅"))
+
+
+@tree.command(name="unmute", description="Unmute a muted member")
+@app_commands.default_permissions(moderate_members=True)
+@app_commands.guild_only()
+async def unmute(i: discord.Interaction, member: discord.Member):
+    await member.timeout(None)
+    await i.response.send_message(tr(i.guild.id, f"تم فك الكتم عن {member} ✅", f"Unmuted {member} ✅"))
+
+
+@tree.command(name="lock", description="Lock a channel for a set time (30m, 2h) or until you unlock it")
+@app_commands.default_permissions(manage_channels=True)
+@app_commands.guild_only()
+async def lock(i: discord.Interaction, channel: discord.TextChannel = None, duration: str = None):
+    ch = channel or i.channel
+    everyone = i.guild.default_role
+    ow = ch.overwrites_for(everyone)
+    if db.execute("SELECT 1 FROM locks WHERE guild=? AND channel=?", (i.guild.id, ch.id)).fetchone():
+        return await i.response.send_message(tr(i.guild.id, "الروم مقفول بالفعل.", "Already locked."), ephemeral=True)
+    prev = ow.send_messages
+    secs = parse_duration(duration) if duration else None
+    if duration and not secs:
+        return await i.response.send_message(tr(i.guild.id, "المدة غلط.", "Bad duration."), ephemeral=True)
+    ow.send_messages = False
+    await ch.set_permissions(everyone, overwrite=ow)
+    db.execute("INSERT OR REPLACE INTO locks VALUES(?,?,?,?)", (i.guild.id, ch.id, now() + secs if secs else None, json.dumps(prev)))
+    db.commit()
+    await i.response.send_message(tr(i.guild.id, f"🔒 تم قفل {ch.mention}" + (f" لمدة {duration}" if secs else ""), f"🔒 Locked {ch.mention}" + (f" for {duration}" if secs else "")))
+
+
+async def do_unlock(guild, channel_id):
+    r = db.execute("SELECT * FROM locks WHERE guild=? AND channel=?", (guild.id, channel_id)).fetchone()
+    if not r:
+        return False
+    ch = guild.get_channel(channel_id)
+    if ch:
+        ow = ch.overwrites_for(guild.default_role)
+        ow.send_messages = json.loads(r["prev"])
+        await ch.set_permissions(guild.default_role, overwrite=None if ow.is_empty() else ow)
+    db.execute("DELETE FROM locks WHERE guild=? AND channel=?", (guild.id, channel_id))
+    db.commit()
+    return True
+
+
+@tree.command(name="unlock", description="Unlock a channel and restore its previous permissions")
+@app_commands.default_permissions(manage_channels=True)
+@app_commands.guild_only()
+async def unlock(i: discord.Interaction, channel: discord.TextChannel = None):
+    ch = channel or i.channel
+    ok = await do_unlock(i.guild, ch.id)
+    await i.response.send_message(tr(i.guild.id, f"🔓 تم فتح {ch.mention}", f"🔓 Unlocked {ch.mention}") if ok else tr(i.guild.id, "الروم مش مقفول بالبوت.", "That channel isn't locked by the bot."), ephemeral=not ok)
+
+
+@tree.command(name="lock-list", description="List the channels that are currently locked")
+@app_commands.default_permissions(manage_channels=True)
+@app_commands.guild_only()
+async def lock_list(i: discord.Interaction):
+    rows = db.execute("SELECT * FROM locks WHERE guild=?", (i.guild.id,)).fetchall()
+    if not rows:
+        return await i.response.send_message(tr(i.guild.id, "مفيش رومات مقفولة.", "No locked channels."), ephemeral=True)
+    lines = [f"<#{r['channel']}>" + (f" - <t:{r['until']}:R>" if r["until"] else "") for r in rows]
+    await i.response.send_message("\n".join(lines), ephemeral=True)
+
+
+@tree.command(name="warn", description="Warn a member (escalates if configured with /warn-config)")
+@app_commands.default_permissions(moderate_members=True)
+@app_commands.guild_only()
+async def warn(i: discord.Interaction, member: discord.Member, reason: str = "-"):
+    e = can_act(i, member)
+    if e:
+        return await i.response.send_message(e, ephemeral=True)
+    db.execute("INSERT INTO warns(guild,user,mod,reason,ts) VALUES(?,?,?,?,?)", (i.guild.id, member.id, i.user.id, reason, now()))
+    db.commit()
+    n = db.execute("SELECT COUNT(*) c FROM warns WHERE guild=? AND user=?", (i.guild.id, member.id)).fetchone()["c"]
+    msg = tr(i.guild.id, f"⚠️ تم تحذير {member.mention} (تحذير رقم {n}). السبب: {reason}", f"⚠️ Warned {member.mention} (warning #{n}). Reason: {reason}")
+    cfg = get(i.guild.id, "warn_cfg")
+    if cfg and n >= cfg["count"]:
+        try:
+            if cfg["action"] == "mute":
+                await member.timeout(dt.timedelta(hours=cfg.get("hours", 1)))
+            elif cfg["action"] == "kick":
+                await member.kick(reason="warn escalation")
+            elif cfg["action"] == "ban":
+                await member.ban(reason="warn escalation")
+            msg += "\n" + tr(i.guild.id, f"🚨 عقوبة تلقائية: {cfg['action']}", f"🚨 Auto action: {cfg['action']}")
+        except discord.HTTPException:
+            msg += "\n" + tr(i.guild.id, "معرفتش أنفذ العقوبة (صلاحيات).", "Couldn't apply the action (permissions).")
+    await i.response.send_message(msg)
+
+
+@tree.command(name="warn-config", description="Set automatic action after N warnings")
+@app_commands.choices(action=[app_commands.Choice(name=x, value=x) for x in ("mute", "kick", "ban", "off")])
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def warn_config(i: discord.Interaction, count: app_commands.Range[int, 1, 50], action: app_commands.Choice[str], mute_hours: app_commands.Range[int, 1, 672] = 1):
+    put(i.guild.id, "warn_cfg", None if action.value == "off" else {"count": count, "action": action.value, "hours": mute_hours})
+    await i.response.send_message("✅", ephemeral=True)
+
+
+@tree.command(name="warnings", description="View warnings for a member")
+@app_commands.default_permissions(moderate_members=True)
+@app_commands.guild_only()
+async def warnings(i: discord.Interaction, member: discord.Member):
+    rows = db.execute("SELECT * FROM warns WHERE guild=? AND user=? ORDER BY id DESC LIMIT 15", (i.guild.id, member.id)).fetchall()
+    if not rows:
+        return await i.response.send_message(tr(i.guild.id, "مفيش تحذيرات.", "No warnings."), ephemeral=True)
+    em = discord.Embed(title=f"⚠️ {member}", color=GREEN)
+    for r in rows:
+        em.add_field(name=f"#{r['id']} - <t:{r['ts']}:d>", value=f"{r['reason']}\n<@{r['mod']}>", inline=False)
+    await i.response.send_message(embed=em, ephemeral=True)
+
+
+async def get_jail_role(guild):
+    rid = get(guild.id, "jail_role")
+    role = guild.get_role(rid) if rid else None
+    if not role:
+        role = await guild.create_role(name="Jailed", color=discord.Color.dark_grey(), reason="jail setup")
+        put(guild.id, "jail_role", role.id)
+    deny = discord.PermissionOverwrite(view_channel=False, send_messages=False, connect=False)
+    for ch in guild.channels:
+        if role not in ch.overwrites:
+            try:
+                await ch.set_permissions(role, overwrite=deny)
+            except discord.HTTPException:
+                pass
+    return role
+
+
+@tree.command(name="jail", description="Jail a member - restricts access to channels")
+@app_commands.default_permissions(moderate_members=True)
+@app_commands.guild_only()
+async def jail(i: discord.Interaction, member: discord.Member, reason: str = None):
+    e = can_act(i, member)
+    if e:
+        return await i.response.send_message(e, ephemeral=True)
+    await i.response.defer()
+    role = await get_jail_role(i.guild)
+    keep = [r.id for r in member.roles if r != i.guild.default_role and not r.managed and r < i.guild.me.top_role]
+    db.execute("INSERT OR REPLACE INTO jails VALUES(?,?,?)", (i.guild.id, member.id, json.dumps(keep)))
+    db.commit()
+    await member.remove_roles(*[discord.Object(x) for x in keep], reason="jail")
+    await member.add_roles(role, reason=f"jail: {reason or '-'}")
+    await i.followup.send(tr(i.guild.id, f"🚔 تم سجن {member.mention}", f"🚔 Jailed {member.mention}"))
+
+
+@tree.command(name="unjail", description="Release a jailed member")
+@app_commands.default_permissions(moderate_members=True)
+@app_commands.guild_only()
+async def unjail(i: discord.Interaction, member: discord.Member):
+    r = db.execute("SELECT roles FROM jails WHERE guild=? AND user=?", (i.guild.id, member.id)).fetchone()
+    if not r:
+        return await i.response.send_message(tr(i.guild.id, "مش مسجون.", "Not jailed."), ephemeral=True)
+    await i.response.defer()
+    jr = i.guild.get_role(get(i.guild.id, "jail_role"))
+    if jr:
+        await member.remove_roles(jr)
+    await member.add_roles(*[discord.Object(x) for x in json.loads(r["roles"])], reason="unjail")
+    db.execute("DELETE FROM jails WHERE guild=? AND user=?", (i.guild.id, member.id))
+    db.commit()
+    await i.followup.send(tr(i.guild.id, f"✅ تم الإفراج عن {member.mention}", f"✅ Released {member.mention}"))
+
+
+@tree.command(name="clear", description="Bulk delete messages from a channel")
+@app_commands.default_permissions(manage_messages=True)
+@app_commands.guild_only()
+async def clear(i: discord.Interaction, amount: app_commands.Range[int, 1, 500], member: discord.Member = None):
+    await i.response.defer(ephemeral=True)
+    chk = (lambda m: m.author == member) if member else None
+    deleted = await i.channel.purge(limit=amount, check=chk)
+    await i.followup.send(tr(i.guild.id, f"تم مسح {len(deleted)} رسالة ✅", f"Deleted {len(deleted)} messages ✅"), ephemeral=True)
+
+
+@tree.command(name="setlog", description="Set the logging channel for events")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def setlog(i: discord.Interaction, channel: discord.TextChannel):
+    put(i.guild.id, "log_channel", channel.id)
+    await i.response.send_message(tr(i.guild.id, f"✅ روم اللوج: {channel.mention}", f"✅ Log channel: {channel.mention}"), ephemeral=True)
+
+
+@tree.command(name="backup", description="Server backup (roles and channels as a JSON file)")
+@app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
+async def backup(i: discord.Interaction):
+    g = i.guild
+    data = {
+        "name": g.name,
+        "roles": [{"name": r.name, "color": r.color.value, "permissions": r.permissions.value, "hoist": r.hoist, "mentionable": r.mentionable, "position": r.position} for r in g.roles if not r.managed and r != g.default_role],
+        "channels": [{"name": c.name, "type": str(c.type), "category": c.category.name if c.category else None, "position": c.position,
+                      "topic": getattr(c, "topic", None), "nsfw": getattr(c, "nsfw", False)} for c in g.channels],
+    }
+    f = discord.File(io.BytesIO(json.dumps(data, ensure_ascii=False, indent=1).encode()), filename=f"backup-{g.id}.json")
+    await i.response.send_message(tr(g.id, "📦 نسخة احتياطية (رتب + رومات، من غير رسايل أو أعضاء).", "📦 Backup (roles + channels, no messages or members)."), file=f, ephemeral=True)
+
+
+# ================================================================ ECONOMY & POINTS
+def prow(guild, user):
+    db.execute("INSERT OR IGNORE INTO points(guild,user) VALUES(?,?)", (guild, user))
+    r = db.execute("SELECT * FROM points WHERE guild=? AND user=?", (guild, user)).fetchone()
+    t = dt.date.today()
+    wk = f"{t.isocalendar()[0]}-{t.isocalendar()[1]}"
+    mk = f"{t.year}-{t.month}"
+    if r["wkey"] != wk or r["mkey"] != mk:
+        db.execute("UPDATE points SET week=CASE WHEN wkey=? THEN week ELSE 0 END, month=CASE WHEN mkey=? THEN month ELSE 0 END, wkey=?, mkey=? WHERE guild=? AND user=?",
+                   (wk, mk, wk, mk, guild, user))
+        db.commit()
+        r = db.execute("SELECT * FROM points WHERE guild=? AND user=?", (guild, user)).fetchone()
+    return r
+
+
+def add_points(guild, user, n, msg=False):
+    prow(guild, user)
+    db.execute("UPDATE points SET total=total+?, week=week+?, month=month+?, msgs=msgs+? WHERE guild=? AND user=?", (n, n, n, 1 if msg else 0, guild, user))
+    db.commit()
+
+
+def bar(frac, n=12):
+    k = int(frac * n)
+    return "▰" * k + "▱" * (n - k)
+
+
+@tree.command(name="points", description="Check your or another member's points")
+@app_commands.guild_only()
+async def points(i: discord.Interaction, member: discord.Member = None):
+    m = member or i.user
+    r = prow(i.guild.id, m.id)
+    await i.response.send_message(tr(i.guild.id, f"💰 {m.mention} عنده **{r['total']}** نقطة.", f"💰 {m.mention} has **{r['total']}** points."))
+
+
+@tree.command(name="rank", description="Show your level rank card")
+@app_commands.guild_only()
+async def rank(i: discord.Interaction, member: discord.Member = None):
+    m = member or i.user
+    r = prow(i.guild.id, m.id)
+    lv = level_of(r["total"])
+    lo, hi = need_for(lv), need_for(lv + 1)
+    pos = db.execute("SELECT COUNT(*)+1 c FROM points WHERE guild=? AND total>?", (i.guild.id, r["total"])).fetchone()["c"]
+    em = discord.Embed(title=str(m), color=parse_color(r["color"]))
+    em.set_thumbnail(url=m.display_avatar.url)
+    em.add_field(name=tr(i.guild.id, "المستوى", "Level"), value=str(lv))
+    em.add_field(name=tr(i.guild.id, "الترتيب", "Rank"), value=f"#{pos}")
+    em.add_field(name=tr(i.guild.id, "النقاط", "Points"), value=str(r["total"]))
+    em.add_field(name=tr(i.guild.id, "التقدم", "Progress"), value=f"{bar((r['total']-lo)/(hi-lo))} {r['total']-lo}/{hi-lo}", inline=False)
+    await i.response.send_message(embed=em)
+
+
+@tree.command(name="rankcard", description="Customize your own rank card color")
+@app_commands.describe(color="Hex color like #39FF14")
+@app_commands.guild_only()
+async def rankcard(i: discord.Interaction, color: str):
+    if not re.fullmatch(r"#?[0-9a-fA-F]{6}", color.strip()):
+        return await i.response.send_message(tr(i.guild.id, "اللون لازم هيكس زي #39FF14", "Color must be hex like #39FF14"), ephemeral=True)
+    prow(i.guild.id, i.user.id)
+    db.execute("UPDATE points SET color=? WHERE guild=? AND user=?", (color, i.guild.id, i.user.id))
+    db.commit()
+    await i.response.send_message("✅", ephemeral=True)
+
+
+@tree.command(name="top", description="Show the points leaderboard")
+@app_commands.choices(period=[app_commands.Choice(name="all-time", value="total"), app_commands.Choice(name="this week", value="week"), app_commands.Choice(name="this month", value="month")])
+@app_commands.guild_only()
+async def top(i: discord.Interaction, period: app_commands.Choice[str] = None):
+    col = period.value if period else "total"
+    rows = db.execute(f"SELECT user,{col} p FROM points WHERE guild=? AND {col}>0 ORDER BY {col} DESC LIMIT 10", (i.guild.id,)).fetchall()
+    if not rows:
+        return await i.response.send_message(tr(i.guild.id, "لسه مفيش نقاط.", "No points yet."), ephemeral=True)
+    medals = ["🥇", "🥈", "🥉"] + ["▫️"] * 7
+    text = "\n".join(f"{medals[n]} <@{r['user']}> - **{r['p']}**" for n, r in enumerate(rows))
+    await i.response.send_message(embed=discord.Embed(title="🏆 " + tr(i.guild.id, "المتصدرين", "Leaderboard"), description=text, color=GREEN))
+
+
+@tree.command(name="transfer", description="Transfer points to another member")
+@app_commands.guild_only()
+async def transfer(i: discord.Interaction, member: discord.Member, amount: app_commands.Range[int, 1, 1000000]):
+    if member.bot or member == i.user:
+        return await i.response.send_message(tr(i.guild.id, "مينفعش.", "Not allowed."), ephemeral=True)
+    r = prow(i.guild.id, i.user.id)
+    if r["total"] < amount:
+        return await i.response.send_message(tr(i.guild.id, "نقاطك مش كفاية.", "Not enough points."), ephemeral=True)
+    prow(i.guild.id, member.id)
+    db.execute("UPDATE points SET total=total-? WHERE guild=? AND user=?", (amount, i.guild.id, i.user.id))
+    db.execute("UPDATE points SET total=total+? WHERE guild=? AND user=?", (amount, i.guild.id, member.id))
+    db.commit()
+    await i.response.send_message(tr(i.guild.id, f"✅ حولت {amount} نقطة لـ {member.mention}", f"✅ Sent {amount} points to {member.mention}"))
+
+
+@tree.command(name="shop", description="Browse the server shop")
+@app_commands.guild_only()
+async def shop(i: discord.Interaction):
+    rows = db.execute("SELECT * FROM shop WHERE guild=?", (i.guild.id,)).fetchall()
+    if not rows:
+        return await i.response.send_message(tr(i.guild.id, "المتجر فاضي.", "The shop is empty."), ephemeral=True)
+    em = discord.Embed(title="🛒 " + tr(i.guild.id, "المتجر", "Shop"), color=GREEN, description=tr(i.guild.id, "اشتري بـ /buy", "Buy with /buy"))
+    for r in rows:
+        em.add_field(name=f"{r['name']} - {r['price']} 💰", value=(r["descr"] or "-") + (f"\n<@&{r['role']}>" if r["role"] else ""), inline=False)
+    await i.response.send_message(embed=em)
+
+
+@tree.command(name="shop-add", description="Add a new item to the shop (staff)")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def shop_add(i: discord.Interaction, name: str, price: app_commands.Range[int, 1, 10000000], role: discord.Role = None, description: str = None):
+    db.execute("INSERT INTO shop(guild,name,price,role,descr) VALUES(?,?,?,?,?)", (i.guild.id, name, price, role.id if role else None, description))
+    db.commit()
+    await i.response.send_message("✅", ephemeral=True)
+
+
+@tree.command(name="shop-remove", description="Remove an item from the shop (staff)")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def shop_remove(i: discord.Interaction, name: str):
+    c = db.execute("DELETE FROM shop WHERE guild=? AND name=?", (i.guild.id, name)).rowcount
+    db.commit()
+    await i.response.send_message("✅" if c else tr(i.guild.id, "مش لاقيه.", "Not found."), ephemeral=True)
+
+
+@tree.command(name="buy", description="Buy an item from the shop")
+@app_commands.guild_only()
+async def buy(i: discord.Interaction, name: str):
+    it = db.execute("SELECT * FROM shop WHERE guild=? AND name=?", (i.guild.id, name)).fetchone()
+    if not it:
+        return await i.response.send_message(tr(i.guild.id, "مش لاقي العنصر.", "Item not found."), ephemeral=True)
+    r = prow(i.guild.id, i.user.id)
+    if r["total"] < it["price"]:
+        return await i.response.send_message(tr(i.guild.id, "نقاطك مش كفاية.", "Not enough points."), ephemeral=True)
+    role = i.guild.get_role(it["role"]) if it["role"] else None
+    if role:
+        if role >= i.guild.me.top_role:
+            return await i.response.send_message(tr(i.guild.id, "الرتبة أعلى من رتبة البوت.", "That role is above the bot's role."), ephemeral=True)
+        await i.user.add_roles(role)
+    db.execute("UPDATE points SET total=total-? WHERE guild=? AND user=?", (it["price"], i.guild.id, i.user.id))
+    db.commit()
+    await i.response.send_message(tr(i.guild.id, f"✅ اشتريت {it['name']}", f"✅ Bought {it['name']}"))
+
+
+# ================================================================ TICKETS
+@tree.command(name="ticket-config", description="Configure ticket settings")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def ticket_config(i: discord.Interaction, category: discord.CategoryChannel = None, support_role: discord.Role = None, log_channel: discord.TextChannel = None):
+    if category:
+        put(i.guild.id, "t_cat", category.id)
+    if support_role:
+        put(i.guild.id, "t_role", support_role.id)
+    if log_channel:
+        put(i.guild.id, "t_log", log_channel.id)
+    await i.response.send_message(tr(i.guild.id, f"✅ الإعدادات: كاتيجوري={get(i.guild.id,'t_cat')} رتبة الدعم={get(i.guild.id,'t_role')}", f"✅ Settings: category={get(i.guild.id,'t_cat')} support role={get(i.guild.id,'t_role')}"), ephemeral=True)
+
+
+@tree.command(name="ticket-setup", description="Deploy the ticket creation panel")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def ticket_setup(i: discord.Interaction, channel: discord.TextChannel = None, title: str = None, text: str = None):
+    ch = channel or i.channel
+    em = discord.Embed(title=title or "🎫 " + tr(i.guild.id, "الدعم الفني", "Support"), color=GREEN,
+                       description=(text or tr(i.guild.id, "اضغط الزرار لفتح تذكرة.", "Press the button to open a ticket.")).replace("\\n", "\n"))
+    v = discord.ui.View(timeout=None)
+    v.add_item(discord.ui.Button(label=tr(i.guild.id, "فتح تذكرة", "Open ticket"), emoji="🎫", style=discord.ButtonStyle.success, custom_id="ticket:open"))
+    await ch.send(embed=em, view=v)
+    await i.response.send_message("✅", ephemeral=True)
+
+
+async def open_ticket(i: discord.Interaction):
+    g = i.guild
+    for c in g.text_channels:
+        if c.topic and c.topic == f"ticket:{i.user.id}":
+            return await i.response.send_message(tr(g.id, f"عندك تذكرة مفتوحة: {c.mention}", f"You already have a ticket: {c.mention}"), ephemeral=True)
+    cat = g.get_channel(get(g.id, "t_cat") or 0)
+    role = g.get_role(get(g.id, "t_role") or 0)
+    ow = {g.default_role: discord.PermissionOverwrite(view_channel=False),
+          i.user: discord.PermissionOverwrite(view_channel=True, send_messages=True, attach_files=True, read_message_history=True),
+          g.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True)}
+    if role:
+        ow[role] = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True)
+    ch = await g.create_text_channel(f"ticket-{re.sub(r'[^a-z0-9]', '', i.user.name.lower()) or i.user.id}", category=cat, overwrites=ow, topic=f"ticket:{i.user.id}")
+    v = discord.ui.View(timeout=None)
+    v.add_item(discord.ui.Button(label=tr(g.id, "إغلاق التذكرة", "Close ticket"), emoji="🔒", style=discord.ButtonStyle.danger, custom_id="ticket:close"))
+    await ch.send(content=f"{i.user.mention}" + (f" {role.mention}" if role else ""),
+                  embed=discord.Embed(description=tr(g.id, "اكتب مشكلتك وفريق الدعم هيرد عليك.", "Describe your issue and the support team will reply."), color=GREEN), view=v)
+    await i.response.send_message(tr(g.id, f"✅ اتفتحت {ch.mention}", f"✅ Opened {ch.mention}"), ephemeral=True)
+
+
+async def close_ticket(i: discord.Interaction):
+    g, ch = i.guild, i.channel
+    owner = int(ch.topic.split(":")[1]) if ch.topic and ch.topic.startswith("ticket:") else None
+    role = g.get_role(get(g.id, "t_role") or 0)
+    if not (i.user.id == owner or i.user.guild_permissions.manage_channels or (role and role in i.user.roles)):
+        return await i.response.send_message(tr(g.id, "مش مسموحلك.", "Not allowed."), ephemeral=True)
+    await i.response.send_message(tr(g.id, "🔒 هتتقفل بعد 5 ثواني...", "🔒 Closing in 5 seconds..."))
+    lc = g.get_channel(get(g.id, "t_log") or 0)
+    if lc:
+        lines = [f"{m.created_at:%Y-%m-%d %H:%M} {m.author}: {m.content}" async for m in ch.history(limit=500, oldest_first=True) if not m.author.bot or m.content]
+        await lc.send(content=f"{ch.name} - closed by {i.user}", file=discord.File(io.BytesIO("\n".join(lines).encode()), filename=f"{ch.name}.txt"))
+    await asyncio.sleep(5)
+    await ch.delete()
+
+
+# ================================================================ GIVEAWAYS & ROLES
+@tree.command(name="giveaway", description="Create a giveaway with optional entry requirements")
+@app_commands.describe(duration="e.g. 30m, 2h, 1d", winners="number of winners", required_role="must have this role", min_level="min level", min_messages="min messages sent (activity)")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def giveaway(i: discord.Interaction, prize: str, duration: str, winners: app_commands.Range[int, 1, 20] = 1,
+                   required_role: discord.Role = None, min_level: int = 0, min_messages: int = 0, channel: discord.TextChannel = None):
+    secs = parse_duration(duration)
+    if not secs:
+        return await i.response.send_message(tr(i.guild.id, "المدة غلط.", "Bad duration."), ephemeral=True)
+    ch = channel or i.channel
+    end = now() + secs
+    desc = tr(i.guild.id, f"اضغط 🎉 للدخول\nينتهي: <t:{end}:R>\nعدد الفائزين: {winners}", f"Press 🎉 to enter\nEnds: <t:{end}:R>\nWinners: {winners}")
+    if required_role:
+        desc += "\n" + tr(i.guild.id, f"لازم رتبة {required_role.mention}", f"Requires {required_role.mention}")
+    if min_level:
+        desc += "\n" + tr(i.guild.id, f"أقل مستوى: {min_level}", f"Min level: {min_level}")
+    if min_messages:
+        desc += "\n" + tr(i.guild.id, f"أقل رسايل: {min_messages}", f"Min messages: {min_messages}")
+    v = discord.ui.View(timeout=None)
+    v.add_item(discord.ui.Button(label=tr(i.guild.id, "دخول", "Enter"), emoji="🎉", style=discord.ButtonStyle.primary, custom_id="gw:enter"))
+    m = await ch.send(embed=discord.Embed(title=f"🎉 {prize}", description=desc, color=GREEN), view=v)
+    db.execute("INSERT INTO giveaways(msg,guild,channel,prize,winners,end_ts,role,min_level,min_msgs) VALUES(?,?,?,?,?,?,?,?,?)",
+               (m.id, i.guild.id, ch.id, prize, winners, end, required_role.id if required_role else None, min_level, min_messages))
+    db.commit()
+    await i.response.send_message(f"✅ {m.jump_url}", ephemeral=True)
+
+
+async def gw_enter(i: discord.Interaction):
+    g = db.execute("SELECT * FROM giveaways WHERE msg=?", (i.message.id,)).fetchone()
+    if not g or g["ended"]:
+        return await i.response.send_message(tr(i.guild.id, "الجيف أواي انتهى.", "This giveaway has ended."), ephemeral=True)
+    if g["role"] and not any(r.id == g["role"] for r in i.user.roles):
+        return await i.response.send_message(tr(i.guild.id, "مش معاك الرتبة المطلوبة.", "You don't have the required role."), ephemeral=True)
+    p = prow(i.guild.id, i.user.id)
+    if level_of(p["total"]) < g["min_level"] or p["msgs"] < g["min_msgs"]:
+        return await i.response.send_message(tr(i.guild.id, "مش مستوفي الشروط (مستوى/نشاط).", "You don't meet the level/activity requirement."), ephemeral=True)
+    if db.execute("SELECT 1 FROM entries WHERE msg=? AND user=?", (g["msg"], i.user.id)).fetchone():
+        db.execute("DELETE FROM entries WHERE msg=? AND user=?", (g["msg"], i.user.id))
+        txt = tr(i.guild.id, "اتشال دخولك.", "Entry removed.")
+    else:
+        db.execute("INSERT INTO entries VALUES(?,?)", (g["msg"], i.user.id))
+        txt = tr(i.guild.id, "✅ دخلت الجيف أواي!", "✅ You're in!")
+    db.commit()
+    await i.response.send_message(txt, ephemeral=True)
+
+
+async def draw(guild, msg_id, n, exclude=()):
+    ids = [r["user"] for r in db.execute("SELECT user FROM entries WHERE msg=?", (msg_id,)).fetchall() if r["user"] not in exclude]
+    ids = [u for u in ids if guild.get_member(u)]
+    random.shuffle(ids)
+    return ids[:n]
+
+
+async def end_giveaway(g):
+    guild = bot.get_guild(g["guild"])
+    db.execute("UPDATE giveaways SET ended=1 WHERE msg=?", (g["msg"],))
+    db.commit()
+    ch = guild.get_channel(g["channel"]) if guild else None
+    if not ch:
+        return
+    win = await draw(guild, g["msg"], g["winners"])
+    text = " ".join(f"<@{u}>" for u in win)
+    try:
+        m = await ch.fetch_message(g["msg"])
+        await m.edit(embed=discord.Embed(title=f"🎉 {g['prize']}", description=tr(guild.id, f"انتهى\nالفائزين: {text or 'محدش'}", f"Ended\nWinners: {text or 'nobody'}"), color=GREEN), view=None)
+    except discord.HTTPException:
+        pass
+    await ch.send(tr(guild.id, f"🎉 مبروك {text}! كسبت **{g['prize']}**", f"🎉 Congrats {text}! You won **{g['prize']}**") if win else tr(guild.id, "محدش دخل الجيف أواي.", "Nobody entered."))
+
+
+@tree.command(name="giveaway-reroll", description="Reroll an ended giveaway: replace one winner or redraw all")
+@app_commands.choices(mode=[app_commands.Choice(name="redraw all", value="all"), app_commands.Choice(name="replace one", value="one")])
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def giveaway_reroll(i: discord.Interaction, message_id: str, mode: app_commands.Choice[str] = None):
+    try:
+        mid = int(message_id)
+    except ValueError:
+        return await i.response.send_message("ID?", ephemeral=True)
+    g = db.execute("SELECT * FROM giveaways WHERE msg=? AND guild=?", (mid, i.guild.id)).fetchone()
+    if not g or not g["ended"]:
+        return await i.response.send_message(tr(i.guild.id, "مش لاقي جيف أواي منتهي بالـID ده.", "No ended giveaway with that ID."), ephemeral=True)
+    n = 1 if (mode and mode.value == "one") else g["winners"]
+    win = await draw(i.guild, mid, n)
+    if not win:
+        return await i.response.send_message(tr(i.guild.id, "مفيش مشتركين.", "No entrants."), ephemeral=True)
+    await i.response.send_message(tr(i.guild.id, f"🎉 الفائز الجديد: {' '.join(f'<@{u}>' for u in win)} - **{g['prize']}**", f"🎉 New winner: {' '.join(f'<@{u}>' for u in win)} - **{g['prize']}**"))
+
+
+@tree.command(name="roles-setup", description="Create a self-assignable role panel (up to 5 roles)")
+@app_commands.default_permissions(manage_roles=True)
+@app_commands.guild_only()
+async def roles_setup(i: discord.Interaction, role1: discord.Role, role2: discord.Role = None, role3: discord.Role = None,
+                      role4: discord.Role = None, role5: discord.Role = None, title: str = None, channel: discord.TextChannel = None):
+    rs = [r for r in (role1, role2, role3, role4, role5) if r]
+    bad = [r.name for r in rs if r >= i.guild.me.top_role or r.managed or r.permissions.administrator]
+    if bad:
+        return await i.response.send_message(tr(i.guild.id, f"مينفعش أديها: {', '.join(bad)} (أعلى من البوت أو أدمن).", f"Can't use: {', '.join(bad)} (above the bot or admin)."), ephemeral=True)
+    v = discord.ui.View(timeout=None)
+    for r in rs:
+        v.add_item(discord.ui.Button(label=r.name[:80], style=discord.ButtonStyle.secondary, custom_id=f"sr:{r.id}"))
+    await (channel or i.channel).send(embed=discord.Embed(title=title or "🎭 " + tr(i.guild.id, "اختار رتبك", "Pick your roles"), color=GREEN,
+                                                        description=tr(i.guild.id, "اضغط على رتبة لأخدها أو تشيلها.", "Press a role to toggle it.")), view=v)
+    await i.response.send_message("✅", ephemeral=True)
+
+
+async def toggle_role(i: discord.Interaction, rid):
+    r = i.guild.get_role(rid)
+    if not r or r >= i.guild.me.top_role or r.permissions.administrator:
+        return await i.response.send_message(tr(i.guild.id, "الرتبة مش متاحة.", "Role unavailable."), ephemeral=True)
+    if r in i.user.roles:
+        await i.user.remove_roles(r)
+        await i.response.send_message(tr(i.guild.id, f"اتشالت {r.name}", f"Removed {r.name}"), ephemeral=True)
+    else:
+        await i.user.add_roles(r)
+        await i.response.send_message(tr(i.guild.id, f"اتضافت {r.name}", f"Added {r.name}"), ephemeral=True)
+
+
+# ================================================================ SETUP & UTILITY
+def fmt(text, member):
+    return (text.replace("{user}", member.mention).replace("{name}", member.display_name)
+            .replace("{server}", member.guild.name).replace("{count}", str(member.guild.member_count)))
+
+
+@tree.command(name="welcome", description="Configure welcome messages")
+@app_commands.describe(message="Use {user} {name} {server} {count}", enabled="turn on/off")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def welcome(i: discord.Interaction, channel: discord.TextChannel, message: str = None, enabled: bool = True):
+    put(i.guild.id, "welcome", {"ch": channel.id, "msg": message or "أهلاً {user} في {server} 👋 أنت العضو رقم {count}", "on": enabled})
+    await i.response.send_message("✅", ephemeral=True)
+
+
+@tree.command(name="leave", description="Configure leave messages")
+@app_commands.describe(message="Use {name} {server} {count}", enabled="turn on/off")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def leave(i: discord.Interaction, channel: discord.TextChannel, message: str = None, enabled: bool = True):
+    put(i.guild.id, "leave", {"ch": channel.id, "msg": message or "{name} غادر السيرفر 👋", "on": enabled})
+    await i.response.send_message("✅", ephemeral=True)
+
+
+@tree.command(name="suggest-setup", description="Set up the suggestions channel")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def suggest_setup(i: discord.Interaction, channel: discord.TextChannel):
+    put(i.guild.id, "suggest", channel.id)
+    await i.response.send_message(tr(i.guild.id, f"✅ أي رسالة في {channel.mention} هتتحول لاقتراح بتصويت 👍👎", f"✅ Messages in {channel.mention} become suggestions with 👍👎 voting"), ephemeral=True)
+
+
+@tree.command(name="autoresponder", description="Create an automatic response trigger")
+@app_commands.choices(action=[app_commands.Choice(name=x, value=x) for x in ("add", "remove", "list")])
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def autoresponder(i: discord.Interaction, action: app_commands.Choice[str], trigger: str = None, response: str = None):
+    g = i.guild.id
+    if action.value == "list":
+        rows = db.execute("SELECT trig,resp FROM autoresp WHERE guild=?", (g,)).fetchall()
+        return await i.response.send_message("\n".join(f"`{r['trig']}` → {r['resp'][:80]}" for r in rows) or "-", ephemeral=True)
+    if not trigger:
+        return await i.response.send_message("trigger?", ephemeral=True)
+    if action.value == "add":
+        if not response:
+            return await i.response.send_message("response?", ephemeral=True)
+        db.execute("INSERT OR REPLACE INTO autoresp VALUES(?,?,?)", (g, trigger.lower().strip(), response))
+    else:
+        db.execute("DELETE FROM autoresp WHERE guild=? AND trig=?", (g, trigger.lower().strip()))
+    db.commit()
+    await i.response.send_message("✅", ephemeral=True)
+
+
+@tree.command(name="embed", description="Build and send a rich embed")
+@app_commands.describe(description="use \\n for new line", color="hex like #39FF14")
+@app_commands.default_permissions(manage_messages=True)
+@app_commands.guild_only()
+async def embed(i: discord.Interaction, description: str, title: str = None, color: str = None, image: str = None,
+                thumbnail: str = None, footer: str = None, channel: discord.TextChannel = None):
+    em = discord.Embed(title=title, description=description.replace("\\n", "\n"), color=parse_color(color))
+    if image:
+        em.set_image(url=image)
+    if thumbnail:
+        em.set_thumbnail(url=thumbnail)
+    if footer:
+        em.set_footer(text=footer)
+    try:
+        await (channel or i.channel).send(embed=em)
+    except discord.HTTPException as e:
+        return await i.response.send_message(f"❌ {e}", ephemeral=True)
+    await i.response.send_message("✅", ephemeral=True)
+
+
+@tree.command(name="language", description="Change the bot language (Arabic/English)")
+@app_commands.choices(lang=[app_commands.Choice(name="العربية", value="ar"), app_commands.Choice(name="English", value="en")])
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def language(i: discord.Interaction, lang: app_commands.Choice[str]):
+    put(i.guild.id, "lang", lang.value)
+    await i.response.send_message("✅", ephemeral=True)
+
+
+@tree.command(name="suggest", description="Send a suggestion")
+@app_commands.guild_only()
+async def suggest(i: discord.Interaction, text: str):
+    cid = get(i.guild.id, "suggest")
+    ch = i.guild.get_channel(cid) if cid else None
+    if not ch:
+        return await i.response.send_message(tr(i.guild.id, "روم الاقتراحات مش متظبط.", "Suggestions channel not set."), ephemeral=True)
+    m = await ch.send(embed=discord.Embed(description=text, color=GREEN).set_author(name=str(i.user), icon_url=i.user.display_avatar.url))
+    await m.add_reaction("👍")
+    await m.add_reaction("👎")
+    await i.response.send_message("✅", ephemeral=True)
+
+
+# ================================================================ EVENTS
+@bot.event
+async def on_interaction(i: discord.Interaction):
+    if i.type != discord.InteractionType.component or not i.guild:
+        return
+    cid = (i.data or {}).get("custom_id", "")
+    try:
+        if cid == "ticket:open":
+            await open_ticket(i)
+        elif cid == "ticket:close":
+            await close_ticket(i)
+        elif cid == "gw:enter":
+            await gw_enter(i)
+        elif cid.startswith("sr:"):
+            await toggle_role(i, int(cid[3:]))
+    except discord.HTTPException as e:
+        if not i.response.is_done():
+            await i.response.send_message(f"❌ {e}", ephemeral=True)
+
+
+@bot.event
+async def on_message(m: discord.Message):
+    if m.author.bot or not m.guild:
+        return
+    g = m.guild.id
+    sid = get(g, "suggest")
+    if sid and m.channel.id == sid and m.content:
+        try:
+            await m.delete()
+            s = await m.channel.send(embed=discord.Embed(description=m.content, color=GREEN).set_author(name=str(m.author), icon_url=m.author.display_avatar.url))
+            await s.add_reaction("👍")
+            await s.add_reaction("👎")
+        except discord.HTTPException:
+            pass
+        return
+    row = db.execute("SELECT resp FROM autoresp WHERE guild=? AND trig=?", (g, m.content.lower().strip())).fetchone()
+    if row:
+        await m.reply(row["resp"], mention_author=False)
+    k = (g, m.author.id)
+    if time.time() - bot.cool.get(k, 0) >= 60:
+        bot.cool[k] = time.time()
+        before = level_of(prow(g, m.author.id)["total"])
+        add_points(g, m.author.id, random.randint(5, 12), msg=True)
+        after = level_of(prow(g, m.author.id)["total"])
+        if after > before:
+            await m.channel.send(tr(g, f"🎉 {m.author.mention} وصل للمستوى **{after}**!", f"🎉 {m.author.mention} reached level **{after}**!"))
+
+
+@bot.event
+async def on_member_join(m: discord.Member):
+    w = get(m.guild.id, "welcome")
+    if w and w["on"] and (ch := m.guild.get_channel(w["ch"])):
+        await ch.send(fmt(w["msg"], m))
+    await send_log(m.guild, log_embed("➕ Member joined", f"{m.mention} ({m})"))
+    j = db.execute("SELECT 1 FROM jails WHERE guild=? AND user=?", (m.guild.id, m.id)).fetchone()
+    if j and (rid := get(m.guild.id, "jail_role")) and (role := m.guild.get_role(rid)):
+        await m.add_roles(role, reason="still jailed")
+
+
+@bot.event
+async def on_member_remove(m: discord.Member):
+    w = get(m.guild.id, "leave")
+    if w and w["on"] and (ch := m.guild.get_channel(w["ch"])):
+        await ch.send(fmt(w["msg"], m))
+    await send_log(m.guild, log_embed("➖ Member left", f"{m} ({m.id})"))
+
+
+@bot.event
+async def on_message_delete(m: discord.Message):
+    if m.guild and not m.author.bot:
+        await send_log(m.guild, log_embed("🗑️ Message deleted", f"{m.author.mention} in {m.channel.mention}\n{m.content or '(no text)'}", 0xFF4040))
+
+
+@bot.event
+async def on_message_edit(a: discord.Message, b: discord.Message):
+    if a.guild and not a.author.bot and a.content != b.content:
+        await send_log(a.guild, log_embed("✏️ Message edited", f"{a.author.mention} in {a.channel.mention}\n**Before:** {a.content}\n**After:** {b.content}"))
+
+
+@bot.event
+async def on_member_ban(guild, user):
+    await send_log(guild, log_embed("🔨 Member banned", f"{user} ({user.id})", 0xFF4040))
+
+
+@bot.event
+async def on_member_unban(guild, user):
+    await send_log(guild, log_embed("♻️ Member unbanned", f"{user} ({user.id})"))
+
+
+@tasks.loop(seconds=15)
+async def background():
+    t = now()
+    for r in db.execute("SELECT * FROM locks WHERE until IS NOT NULL AND until<=?", (t,)).fetchall():
+        g = bot.get_guild(r["guild"])
+        if g:
+            try:
+                await do_unlock(g, r["channel"])
+            except discord.HTTPException:
+                pass
+    for g in db.execute("SELECT * FROM giveaways WHERE ended=0 AND end_ts<=?", (t,)).fetchall():
+        try:
+            await end_giveaway(g)
+        except Exception as e:
+            print("giveaway error", e)
+
+
+if __name__ == "__main__":
+    if not TOKEN:
+        raise SystemExit("Set the DISCORD_TOKEN environment variable.")
+    bot.run(TOKEN)

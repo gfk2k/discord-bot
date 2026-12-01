@@ -1657,7 +1657,7 @@ async def on_member_join(m: discord.Member):
             await m.add_roles(arole, reason="autorole")
         except discord.HTTPException as e:
             print("autorole error", e)
-    await send_log(m.guild, log_embed("➕ Member joined", f"{m.mention} ({m})"))
+    await lg(m.guild, "members", log_embed("➕ Member joined", f"{m.mention} ({m})\nعمر الحساب: <t:{int(m.created_at.timestamp())}:R>"))
     j = db.execute("SELECT 1 FROM jails WHERE guild=? AND user=?", (m.guild.id, m.id)).fetchone()
     if j and (rid := get(m.guild.id, "jail_role")) and (role := m.guild.get_role(rid)):
         await m.add_roles(role, reason="still jailed")
@@ -1668,29 +1668,271 @@ async def on_member_remove(m: discord.Member):
     w = get(m.guild.id, "leave")
     if w and w["on"] and (ch := m.guild.get_channel(w["ch"])):
         await ch.send(fmt(w["msg"], m))
-    await send_log(m.guild, log_embed("➖ Member left", f"{m} ({m.id})"))
+    await lg(m.guild, "members", log_embed("➖ Member left", f"{m} ({m.id})"))
+
+
+# ================================================================ REACTION ROLES + BUTTON ROLES + FULL LOGGING
+LOG_CATS = ("messages", "members", "roles", "channels", "voice", "bans")
+
+
+def log_on(gid, cat):
+    return cat not in (get(gid, "log_off", []) or [])
+
+
+async def lg(guild, cat, embed):
+    if log_on(guild.id, cat):
+        await send_log(guild, embed)
+
+
+async def audit_who(guild, action, target_id=None):
+    try:
+        async for e in guild.audit_logs(limit=5, action=action):
+            if (target_id is None or getattr(e.target, "id", None) == target_id) and (discord.utils.utcnow() - e.created_at).total_seconds() < 15:
+                return e.user
+    except Exception:
+        pass
+    return None
+
+
+def by(u):
+    return f"\nبواسطة: {u.mention}" if u else ""
+
+
+logs_g = app_commands.Group(name="logs", description="Server logging", default_permissions=discord.Permissions(manage_guild=True), guild_only=True)
+tree.add_command(logs_g)
+
+
+@logs_g.command(name="status", description="Show which log types are on")
+async def logs_status(i: discord.Interaction):
+    off = get(i.guild.id, "log_off", []) or []
+    cid = get(i.guild.id, "log_channel")
+    t = "\n".join(f"{'❌' if c in off else '✅'} {c}" for c in LOG_CATS)
+    await i.response.send_message(f"روم اللوج: {('<#%d>' % cid) if cid else 'مش محدد، استخدم /setlog'}\n{t}", ephemeral=True)
+
+
+@logs_g.command(name="toggle", description="Turn a log type on or off")
+@app_commands.choices(category=[app_commands.Choice(name=x, value=x) for x in LOG_CATS])
+async def logs_toggle(i: discord.Interaction, category: app_commands.Choice[str], enabled: bool):
+    off = set(get(i.guild.id, "log_off", []) or [])
+    (off.discard if enabled else off.add)(category.value)
+    put(i.guild.id, "log_off", sorted(off))
+    await i.response.send_message("✅", ephemeral=True)
+
+
+@bot.event
+async def on_member_update(a: discord.Member, b: discord.Member):
+    if a.roles != b.roles:
+        add = [r for r in b.roles if r not in a.roles]
+        rem = [r for r in a.roles if r not in b.roles]
+        txt = "\n".join([f"➕ {r.mention}" for r in add] + [f"➖ {r.mention}" for r in rem])
+        await lg(b.guild, "roles", log_embed("🎭 Member roles changed", f"{b.mention}\n{txt}"))
+    if a.nick != b.nick:
+        await lg(b.guild, "members", log_embed("📝 Nickname changed", f"{b.mention}\n{a.nick or '-'} ➜ {b.nick or '-'}"))
+
+
+@bot.event
+async def on_guild_role_create(r):
+    await lg(r.guild, "roles", log_embed("🆕 Role created", f"{r.mention} ({r.name})"))
+
+
+@bot.event
+async def on_guild_role_delete(r):
+    await lg(r.guild, "roles", log_embed("🗑️ Role deleted", f"{r.name}" + by(await audit_who(r.guild, discord.AuditLogAction.role_delete, r.id)), 0xFF4040))
+
+
+@bot.event
+async def on_guild_role_update(a, b):
+    ch = []
+    if a.name != b.name:
+        ch.append(f"الاسم: {a.name} ➜ {b.name}")
+    if a.permissions != b.permissions:
+        ch.append("الصلاحيات اتغيرت")
+    if a.color != b.color:
+        ch.append("اللون اتغير")
+    if ch:
+        await lg(b.guild, "roles", log_embed("🛠️ Role updated", f"{b.mention}\n" + "\n".join(ch)))
+
+
+@bot.event
+async def on_guild_channel_create(c):
+    await lg(c.guild, "channels", log_embed("🆕 Channel created", f"{c.mention} ({c.name})"))
+
+
+@bot.event
+async def on_guild_channel_delete(c):
+    await lg(c.guild, "channels", log_embed("🗑️ Channel deleted", f"#{c.name}" + by(await audit_who(c.guild, discord.AuditLogAction.channel_delete, c.id)), 0xFF4040))
+
+
+@bot.event
+async def on_guild_channel_update(a, b):
+    ch = []
+    if a.name != b.name:
+        ch.append(f"الاسم: {a.name} ➜ {b.name}")
+    if getattr(a, "topic", None) != getattr(b, "topic", None):
+        ch.append("الوصف اتغير")
+    if a.overwrites != b.overwrites:
+        ch.append("الصلاحيات اتغيرت")
+    if ch:
+        await lg(b.guild, "channels", log_embed("🛠️ Channel updated", f"{b.mention}\n" + "\n".join(ch)))
+
+
+@bot.event
+async def on_voice_state_update(m, a, b):
+    if m.bot or a.channel == b.channel:
+        return
+    if a.channel is None:
+        t = f"🔊 دخل {b.channel.mention}"
+    elif b.channel is None:
+        t = f"🔇 خرج من {a.channel.mention}"
+    else:
+        t = f"🔁 انتقل {a.channel.mention} ➜ {b.channel.mention}"
+    await lg(m.guild, "voice", log_embed("🎙️ Voice", f"{m.mention} {t}"))
+
+
+@bot.event
+async def on_bulk_message_delete(msgs):
+    if msgs and msgs[0].guild:
+        await lg(msgs[0].guild, "messages", log_embed("🧹 Bulk delete", f"{len(msgs)} رسالة اتمسحت في {msgs[0].channel.mention}", 0xFF4040))
 
 
 @bot.event
 async def on_message_delete(m: discord.Message):
     if m.guild and not m.author.bot:
-        await send_log(m.guild, log_embed("🗑️ Message deleted", f"{m.author.mention} in {m.channel.mention}\n{m.content or '(no text)'}", 0xFF4040))
+        att = ("\n" + "\n".join(a.url for a in m.attachments)) if m.attachments else ""
+        await lg(m.guild, "messages", log_embed("🗑️ Message deleted", f"{m.author.mention} in {m.channel.mention}\n{m.content or '(no text)'}{att}", 0xFF4040))
 
 
 @bot.event
 async def on_message_edit(a: discord.Message, b: discord.Message):
     if a.guild and not a.author.bot and a.content != b.content:
-        await send_log(a.guild, log_embed("✏️ Message edited", f"{a.author.mention} in {a.channel.mention}\n**Before:** {a.content}\n**After:** {b.content}"))
+        await lg(a.guild, "messages", log_embed("✏️ Message edited", f"{a.author.mention} in {a.channel.mention} [Jump]({b.jump_url})\n**Before:** {a.content[:1500]}\n**After:** {b.content[:1500]}"))
 
 
 @bot.event
 async def on_member_ban(guild, user):
-    await send_log(guild, log_embed("🔨 Member banned", f"{user} ({user.id})", 0xFF4040))
+    await lg(guild, "bans", log_embed("🔨 Member banned", f"{user} ({user.id})" + by(await audit_who(guild, discord.AuditLogAction.ban, user.id)), 0xFF4040))
 
 
 @bot.event
 async def on_member_unban(guild, user):
-    await send_log(guild, log_embed("♻️ Member unbanned", f"{user} ({user.id})"))
+    await lg(guild, "bans", log_embed("♻️ Member unbanned", f"{user} ({user.id})" + by(await audit_who(guild, discord.AuditLogAction.unban, user.id))))
+
+
+# ---- reaction roles
+db.execute("CREATE TABLE IF NOT EXISTS rr(guild INTEGER, msg INTEGER, emoji TEXT, role INTEGER, PRIMARY KEY(guild,msg,emoji))")
+db.commit()
+rrg = app_commands.Group(name="reactionrole", description="Reaction roles", default_permissions=discord.Permissions(manage_roles=True), guild_only=True)
+tree.add_command(rrg)
+
+
+def role_ok(guild, r):
+    return r and r < guild.me.top_role and not r.managed and not r.permissions.administrator
+
+
+@rrg.command(name="add", description="React with an emoji on a message to get a role")
+@app_commands.describe(message_id="ID of the message (same channel)", emoji="Emoji, e.g. 🎮")
+async def rr_add(i: discord.Interaction, message_id: str, emoji: str, role: discord.Role):
+    if not role_ok(i.guild, role):
+        return await i.response.send_message("الرتبة أعلى من رتبة البوت أو أدمن.", ephemeral=True)
+    try:
+        msg = await i.channel.fetch_message(int(message_id))
+        await msg.add_reaction(emoji.strip())
+    except Exception:
+        return await i.response.send_message("مش لاقي الرسالة في الروم دي أو الإيموجي غلط. شغل الأمر في نفس روم الرسالة.", ephemeral=True)
+    db.execute("INSERT OR REPLACE INTO rr VALUES(?,?,?,?)", (i.guild.id, msg.id, str(discord.PartialEmoji.from_str(emoji.strip())), role.id))
+    db.commit()
+    await i.response.send_message(f"✅ {emoji} ➜ {role.mention}", ephemeral=True)
+
+
+@rrg.command(name="remove", description="Remove a reaction role")
+async def rr_rem(i: discord.Interaction, message_id: str, emoji: str):
+    db.execute("DELETE FROM rr WHERE guild=? AND msg=? AND emoji=?", (i.guild.id, int(message_id), str(discord.PartialEmoji.from_str(emoji.strip()))))
+    db.commit()
+    await i.response.send_message("✅", ephemeral=True)
+
+
+@rrg.command(name="list", description="List reaction roles")
+async def rr_list(i: discord.Interaction):
+    rows = db.execute("SELECT * FROM rr WHERE guild=?", (i.guild.id,)).fetchall()
+    await i.response.send_message("\n".join(f"{r['emoji']} ➜ <@&{r['role']}> (رسالة {r['msg']})" for r in rows) or "مفيش.", ephemeral=True)
+
+
+async def rr_handle(p: discord.RawReactionActionEvent, add):
+    if not p.guild_id or p.user_id == bot.user.id:
+        return
+    r = db.execute("SELECT role FROM rr WHERE guild=? AND msg=? AND emoji=?", (p.guild_id, p.message_id, str(p.emoji))).fetchone()
+    if not r:
+        return
+    g = bot.get_guild(p.guild_id)
+    m = g.get_member(p.user_id) if g else None
+    role = g.get_role(r["role"]) if g else None
+    if not m or not role_ok(g, role):
+        return
+    try:
+        await (m.add_roles if add else m.remove_roles)(role, reason="reaction role")
+    except discord.HTTPException:
+        pass
+
+
+@bot.event
+async def on_raw_reaction_add(p):
+    await rr_handle(p, True)
+
+
+@bot.event
+async def on_raw_reaction_remove(p):
+    await rr_handle(p, False)
+
+
+# ---- button roles (extend a panel, colors, emoji)
+brg = app_commands.Group(name="buttonrole", description="Button roles", default_permissions=discord.Permissions(manage_roles=True), guild_only=True)
+tree.add_command(brg)
+
+
+@brg.command(name="panel", description="Create a button role panel with first role")
+@app_commands.choices(color=[app_commands.Choice(name=x, value=x) for x in ("grey", "blue", "green", "red")])
+async def br_panel(i: discord.Interaction, role: discord.Role, title: str = None, description: str = None, emoji: str = None,
+                   color: app_commands.Choice[str] = None, channel: discord.TextChannel = None):
+    if not role_ok(i.guild, role):
+        return await i.response.send_message("الرتبة أعلى من رتبة البوت أو أدمن.", ephemeral=True)
+    v = discord.ui.View(timeout=None)
+    v.add_item(make_rbtn(role, emoji, color.value if color else "grey"))
+    m = await (channel or i.channel).send(embed=discord.Embed(title=title or "🎭 اختار رتبك", color=PURPLE, description=description or "اضغط على زرار لأخذ الرتبة أو شيلها."), view=v)
+    await i.response.send_message(f"✅ اتعملت. أضف رتب بـ /buttonrole add message_id:{m.id}", ephemeral=True)
+
+
+STY = {"grey": discord.ButtonStyle.secondary, "blue": discord.ButtonStyle.primary, "green": discord.ButtonStyle.success, "red": discord.ButtonStyle.danger}
+
+
+def make_rbtn(role, emoji, color):
+    try:
+        em = discord.PartialEmoji.from_str(emoji.strip()) if emoji else None
+    except Exception:
+        em = None
+    return discord.ui.Button(label=role.name[:80], emoji=em, style=STY.get(color, STY["grey"]), custom_id=f"sr:{role.id}")
+
+
+@brg.command(name="add", description="Add a role button to an existing panel (same channel)")
+@app_commands.choices(color=[app_commands.Choice(name=x, value=x) for x in ("grey", "blue", "green", "red")])
+async def br_add(i: discord.Interaction, message_id: str, role: discord.Role, emoji: str = None, color: app_commands.Choice[str] = None):
+    if not role_ok(i.guild, role):
+        return await i.response.send_message("الرتبة أعلى من رتبة البوت أو أدمن.", ephemeral=True)
+    try:
+        msg = await i.channel.fetch_message(int(message_id))
+    except Exception:
+        return await i.response.send_message("مش لاقي الرسالة. شغل الأمر في نفس روم اللوحة.", ephemeral=True)
+    if msg.author.id != bot.user.id:
+        return await i.response.send_message("لازم تكون لوحة من البوت.", ephemeral=True)
+    v = discord.ui.View.from_message(msg, timeout=None)
+    if len(v.children) >= 25:
+        return await i.response.send_message("اللوحة امتلأت (25 زرار).", ephemeral=True)
+    if any(getattr(c, "custom_id", "") == f"sr:{role.id}" for c in v.children):
+        return await i.response.send_message("الرتبة موجودة بالفعل.", ephemeral=True)
+    v.add_item(make_rbtn(role, emoji, color.value if color else "grey"))
+    await msg.edit(view=v)
+    await i.response.send_message("✅", ephemeral=True)
+
+
 
 
 @tasks.loop(seconds=15)

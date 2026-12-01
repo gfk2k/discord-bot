@@ -158,61 +158,300 @@ def log_embed(title, desc, color=GREEN):
     return discord.Embed(title=title, description=desc[:4000], color=color, timestamp=discord.utils.utcnow())
 
 
+# ================================================================ CASES (moderation core)
+db.execute("CREATE TABLE IF NOT EXISTS cases(guild INTEGER, num INTEGER, kind TEXT, user INTEGER, mod INTEGER, reason TEXT, ts INTEGER, dur INTEGER DEFAULT 0, until INTEGER DEFAULT 0, active INTEGER DEFAULT 0, PRIMARY KEY(guild,num))")
+try:
+    db.execute("ALTER TABLE warns ADD COLUMN case_num INTEGER DEFAULT 0")
+except sqlite3.OperationalError:
+    pass
+db.commit()
+KIND_AR = {"ban": "حظر", "tempban": "حظر مؤقت", "unban": "فك حظر", "kick": "طرد", "mute": "كتم", "unmute": "فك كتم", "warn": "تحذير", "delwarn": "حذف تحذير",
+           "jail": "سجن", "unjail": "افراج", "note": "ملاحظة"}
+KIND_EMO = {"ban": "🔨", "tempban": "⏳", "unban": "🔓", "kick": "👢", "mute": "🔇", "unmute": "🔊", "warn": "⚠️", "delwarn": "🧹", "jail": "🚔", "unjail": "✅", "note": "📝"}
+
+
+def fmt_dur(s):
+    s = int(s)
+    d, r = divmod(s, 86400)
+    h, r = divmod(r, 3600)
+    m = r // 60
+    return " ".join(x for x in ((f"{d} يوم" if d else ""), (f"{h} ساعة" if h else ""), (f"{m} دقيقة" if m else ""), (f"{s} ثانية" if s < 60 else "")) if x) or "0"
+
+
+def case_embed(c, guild=None):
+    k = c["kind"]
+    e = discord.Embed(title=f"{KIND_EMO.get(k, '📌')} قضية #{c['num']} | {KIND_AR.get(k, k)}", color=PURPLE, timestamp=discord.utils.utcnow())
+    e.add_field(name="العضو", value=f"<@{c['user']}> (`{c['user']}`)")
+    e.add_field(name="المشرف", value=f"<@{c['mod']}>")
+    if c["dur"]:
+        e.add_field(name="المدة", value=fmt_dur(c["dur"]))
+    e.add_field(name="السبب", value=(c["reason"] or "-")[:900], inline=False)
+    e.add_field(name="الوقت", value=f"<t:{c['ts']}:f>")
+    return e
+
+
+async def dm_case(guild, user, kind, reason, secs=0, num=None):
+    try:
+        e = discord.Embed(title=f"{KIND_EMO.get(kind, '📌')} {KIND_AR.get(kind, kind)} في سيرفر {guild.name}", color=PURPLE)
+        e.add_field(name="السبب", value=(reason or "-")[:900], inline=False)
+        if secs:
+            e.add_field(name="المدة", value=fmt_dur(secs))
+        if num:
+            e.add_field(name="رقم القضية", value=f"#{num}")
+        await user.send(embed=e)
+    except Exception:
+        pass
+
+
+async def new_case(guild, kind, user_id, mod_id, reason, secs=0, dm_user=None):
+    n = (db.execute("SELECT COALESCE(MAX(num),0)+1 n FROM cases WHERE guild=?", (guild.id,)).fetchone()["n"])
+    t = now()
+    until = t + secs if (secs and kind == "tempban") else 0
+    db.execute("INSERT INTO cases(guild,num,kind,user,mod,reason,ts,dur,until,active) VALUES(?,?,?,?,?,?,?,?,?,?)",
+               (guild.id, n, kind, user_id, mod_id, reason or "-", t, secs or 0, until, 1 if until else 0))
+    db.commit()
+    c = db.execute("SELECT * FROM cases WHERE guild=? AND num=?", (guild.id, n)).fetchone()
+    cid = get(guild.id, "mod_log") or get(guild.id, "log_channel")
+    ch = guild.get_channel(cid) if cid else None
+    if ch:
+        try:
+            await ch.send(embed=case_embed(c))
+        except discord.HTTPException:
+            pass
+    if dm_user is not None:
+        await dm_case(guild, dm_user, kind, reason, secs, n)
+    return n
+
+
+def can_act_m(g, mod, target):
+    """hierarchy check for a moderator Member; returns Arabic error text or None"""
+    if isinstance(target, discord.Member):
+        if target.id == g.owner_id or target.id == mod.id:
+            return "مينفعش على الشخص ده."
+        if mod.id != g.owner_id and target.top_role >= mod.top_role:
+            return "رتبته أعلى منك أو زيك."
+        if target.top_role >= g.me.top_role:
+            return "رتبته أعلى من رتبة البوت."
+    return None
+
+
+async def mod_ban(g, mod, target, reason=None, secs=0, delete_days=0):
+    e = can_act_m(g, mod, target)
+    if e:
+        return False, e
+    await dm_case(g, target, "tempban" if secs else "ban", reason, secs)
+    try:
+        await g.ban(target, reason=f"{mod}: {reason or '-'}", delete_message_seconds=min(max(delete_days, 0), 7) * 86400)
+    except discord.HTTPException:
+        return False, "معرفتش احظره (صلاحيات البوت)."
+    n = await new_case(g, "tempban" if secs else "ban", target.id, mod.id, reason, secs)
+    return True, f"🔨 تم حظر {target} " + (f"لمدة {fmt_dur(secs)} " if secs else "") + f"(قضية #{n})"
+
+
+async def mod_kick(g, mod, target, reason=None):
+    e = can_act_m(g, mod, target)
+    if e:
+        return False, e
+    await dm_case(g, target, "kick", reason)
+    try:
+        await g.kick(target, reason=f"{mod}: {reason or '-'}")
+    except discord.HTTPException:
+        return False, "معرفتش اطرده (صلاحيات البوت)."
+    n = await new_case(g, "kick", target.id, mod.id, reason)
+    return True, f"👢 تم طرد {target} (قضية #{n})"
+
+
+async def mod_mute(g, mod, target, secs, reason=None):
+    e = can_act_m(g, mod, target)
+    if e:
+        return False, e
+    if not secs or secs > 28 * 86400:
+        return False, "المدة غلط (مثال 30m أو 2h، أقصى 28d)."
+    try:
+        await target.timeout(dt.timedelta(seconds=secs), reason=f"{mod}: {reason or '-'}")
+    except discord.HTTPException:
+        return False, "معرفتش اكتمه (صلاحيات البوت)."
+    n = await new_case(g, "mute", target.id, mod.id, reason, secs, dm_user=target)
+    return True, f"🔇 تم كتم {target} لمدة {fmt_dur(secs)} (قضية #{n})"
+
+
+async def mod_unmute(g, mod, target, reason=None):
+    try:
+        await target.timeout(None)
+    except discord.HTTPException:
+        return False, "معرفتش افك الكتم (صلاحيات البوت)."
+    n = await new_case(g, "unmute", target.id, mod.id, reason)
+    return True, f"🔊 تم فك الكتم عن {target} (قضية #{n})"
+
+
+async def mod_unban(g, mod, user_id, reason=None):
+    try:
+        await g.unban(discord.Object(int(user_id)))
+    except (ValueError, discord.NotFound):
+        return False, "مش لاقيه في المحظورين."
+    except discord.HTTPException:
+        return False, "معرفتش افك الحظر (صلاحيات البوت)."
+    db.execute("UPDATE cases SET active=0 WHERE guild=? AND user=? AND active=1", (g.id, int(user_id)))
+    n = await new_case(g, "unban", int(user_id), mod.id, reason)
+    return True, f"🔓 تم فك الحظر (قضية #{n})"
+
+
+async def mod_warn(g, mod, target, reason="-"):
+    e = can_act_m(g, mod, target)
+    if e:
+        return False, e
+    n = await new_case(g, "warn", target.id, mod.id, reason, dm_user=target)
+    db.execute("INSERT INTO warns(guild,user,mod,reason,ts,case_num) VALUES(?,?,?,?,?,?)", (g.id, target.id, mod.id, reason, now(), n))
+    db.commit()
+    cnt = db.execute("SELECT COUNT(*) c FROM warns WHERE guild=? AND user=?", (g.id, target.id)).fetchone()["c"]
+    msg = f"⚠️ تم تحذير {target.mention} (تحذير رقم {cnt}، قضية #{n}). السبب: {reason}"
+    cfg = get(g.id, "warn_cfg")
+    if cfg and cnt >= cfg["count"]:
+        bot_mod = g.me
+        try:
+            if cfg["action"] == "mute":
+                ok_, t_ = await mod_mute(g, bot_mod, target, cfg.get("hours", 1) * 3600, f"تحذيرات متراكمة ({cnt})")
+            elif cfg["action"] == "kick":
+                ok_, t_ = await mod_kick(g, bot_mod, target, f"تحذيرات متراكمة ({cnt})")
+            elif cfg["action"] == "ban":
+                ok_, t_ = await mod_ban(g, bot_mod, target, f"تحذيرات متراكمة ({cnt})")
+            else:
+                ok_, t_ = True, ""
+            msg += "\n🚨 عقوبة تلقائية: " + (t_ if ok_ else "معرفتش انفذها (صلاحيات).")
+        except discord.HTTPException:
+            msg += "\n🚨 معرفتش انفذ العقوبة (صلاحيات)."
+    return True, msg
+
+
+async def tempban_check():
+    t = now()
+    for r in db.execute("SELECT * FROM cases WHERE active=1 AND kind='tempban' AND until>0 AND until<=?", (t,)).fetchall():
+        g = bot.get_guild(r["guild"])
+        db.execute("UPDATE cases SET active=0 WHERE guild=? AND num=?", (r["guild"], r["num"]))
+        db.commit()
+        if g:
+            try:
+                await g.unban(discord.Object(r["user"]), reason="tempban expired")
+            except discord.HTTPException:
+                pass
+            await new_case(g, "unban", r["user"], bot.user.id, f"انتهى الحظر المؤقت (قضية #{r['num']})")
+
+
 # ================================================================ MODERATION
-@tree.command(name="ban", description="Ban a member from the server")
+@tree.command(name="ban", description="Ban a member (optionally temporary)")
 @app_commands.default_permissions(ban_members=True)
 @app_commands.guild_only()
-async def ban(i: discord.Interaction, member: discord.Member, reason: str = None):
-    e = can_act(i, member)
-    if e:
-        return await i.response.send_message(e, ephemeral=True)
-    await member.ban(reason=f"{i.user}: {reason or '-'}")
-    await i.response.send_message(tr(i.guild.id, f"تم حظر {member} ✅", f"Banned {member} ✅"))
+async def ban(i: discord.Interaction, member: discord.Member, reason: str = None, duration: str = None, delete_days: app_commands.Range[int, 0, 7] = 0):
+    secs = parse_duration(duration) if duration else 0
+    if duration and not secs:
+        return await i.response.send_message("المدة غلط (مثال 7d او 12h).", ephemeral=True)
+    await i.response.defer()
+    ok_, t = await mod_ban(i.guild, i.user, member, reason, secs, delete_days)
+    await i.followup.send(t, ephemeral=not ok_)
 
 
 @tree.command(name="unban", description="Unban a previously banned user")
 @app_commands.default_permissions(ban_members=True)
 @app_commands.guild_only()
-async def unban(i: discord.Interaction, user_id: str):
-    try:
-        await i.guild.unban(discord.Object(int(user_id)))
-        await i.response.send_message(tr(i.guild.id, "تم فك الحظر ✅", "Unbanned ✅"))
-    except (ValueError, discord.NotFound):
-        await i.response.send_message(tr(i.guild.id, "مش لاقيه في المحظورين.", "Not found in the ban list."), ephemeral=True)
+async def unban(i: discord.Interaction, user_id: str, reason: str = None):
+    ok_, t = await mod_unban(i.guild, i.user, user_id, reason)
+    await i.response.send_message(t, ephemeral=not ok_)
 
 
 @tree.command(name="kick", description="Kick a member from the server")
 @app_commands.default_permissions(kick_members=True)
 @app_commands.guild_only()
 async def kick(i: discord.Interaction, member: discord.Member, reason: str = None):
-    e = can_act(i, member)
-    if e:
-        return await i.response.send_message(e, ephemeral=True)
-    await member.kick(reason=f"{i.user}: {reason or '-'}")
-    await i.response.send_message(tr(i.guild.id, f"تم طرد {member} ✅", f"Kicked {member} ✅"))
+    await i.response.defer()
+    ok_, t = await mod_kick(i.guild, i.user, member, reason)
+    await i.followup.send(t, ephemeral=not ok_)
 
 
-@tree.command(name="mute", description="Mute a member for a specified duration")
+@tree.command(name="mute", description="Timeout a member for a specified duration")
 @app_commands.describe(duration="e.g. 10m, 2h, 1d (max 28d)")
 @app_commands.default_permissions(moderate_members=True)
 @app_commands.guild_only()
 async def mute(i: discord.Interaction, member: discord.Member, duration: str = "10m", reason: str = None):
-    e = can_act(i, member)
-    if e:
-        return await i.response.send_message(e, ephemeral=True)
-    secs = parse_duration(duration)
-    if not secs or secs > 28 * 86400:
-        return await i.response.send_message(tr(i.guild.id, "المدة غلط (مثال 30m أو 2h، أقصى 28d).", "Bad duration (e.g. 30m, 2h, max 28d)."), ephemeral=True)
-    await member.timeout(dt.timedelta(seconds=secs), reason=f"{i.user}: {reason or '-'}")
-    await i.response.send_message(tr(i.guild.id, f"تم كتم {member} لمدة {duration} ✅", f"Muted {member} for {duration} ✅"))
+    ok_, t = await mod_mute(i.guild, i.user, member, parse_duration(duration), reason)
+    await i.response.send_message(t, ephemeral=not ok_)
 
 
-@tree.command(name="unmute", description="Unmute a muted member")
+@tree.command(name="unmute", description="Remove a member's timeout")
 @app_commands.default_permissions(moderate_members=True)
 @app_commands.guild_only()
-async def unmute(i: discord.Interaction, member: discord.Member):
-    await member.timeout(None)
-    await i.response.send_message(tr(i.guild.id, f"تم فك الكتم عن {member} ✅", f"Unmuted {member} ✅"))
+async def unmute(i: discord.Interaction, member: discord.Member, reason: str = None):
+    ok_, t = await mod_unmute(i.guild, i.user, member, reason)
+    await i.response.send_message(t, ephemeral=not ok_)
+
+
+@tree.command(name="case", description="Show a moderation case by number")
+@app_commands.default_permissions(moderate_members=True)
+@app_commands.guild_only()
+async def case_cmd(i: discord.Interaction, case_num: int):
+    c = db.execute("SELECT * FROM cases WHERE guild=? AND num=?", (i.guild.id, case_num)).fetchone()
+    if not c:
+        return await i.response.send_message("❌ مفيش قضية بالرقم ده.", ephemeral=True)
+    await i.response.send_message(embed=case_embed(c), ephemeral=True)
+
+
+@tree.command(name="cases", description="List a member's moderation history")
+@app_commands.default_permissions(moderate_members=True)
+@app_commands.guild_only()
+async def cases_cmd(i: discord.Interaction, member: discord.Member):
+    rows = db.execute("SELECT * FROM cases WHERE guild=? AND user=? ORDER BY num DESC LIMIT 20", (i.guild.id, member.id)).fetchall()
+    if not rows:
+        return await i.response.send_message("✨ سجله نضيف.", ephemeral=True)
+    lines = [f"`#{r['num']}` {KIND_EMO.get(r['kind'], '')} **{KIND_AR.get(r['kind'], r['kind'])}** - <t:{r['ts']}:d> - {(r['reason'] or '-')[:60]}" for r in rows]
+    await i.response.send_message(embed=discord.Embed(title=f"📚 سجل {member.display_name}", description="\n".join(lines), color=PURPLE), ephemeral=True)
+
+
+@tree.command(name="note", description="Add a private staff note about a member")
+@app_commands.default_permissions(moderate_members=True)
+@app_commands.guild_only()
+async def note(i: discord.Interaction, member: discord.Member, text: str):
+    n = await new_case(i.guild, "note", member.id, i.user.id, text)
+    await i.response.send_message(f"📝 اتسجلت (قضية #{n}).", ephemeral=True)
+
+
+@tree.command(name="tempbans", description="List active temporary bans")
+@app_commands.default_permissions(ban_members=True)
+@app_commands.guild_only()
+async def tempbans(i: discord.Interaction):
+    rows = db.execute("SELECT * FROM cases WHERE guild=? AND kind='tempban' AND active=1 ORDER BY until", (i.guild.id,)).fetchall()
+    if not rows:
+        return await i.response.send_message("مفيش حظر مؤقت شغال.", ephemeral=True)
+    await i.response.send_message("\n".join(f"`#{r['num']}` <@{r['user']}> - ينتهي <t:{r['until']}:R>" for r in rows), ephemeral=True)
+
+
+@tree.command(name="modlog", description="Set the channel for moderation case logs")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def modlog(i: discord.Interaction, channel: discord.TextChannel):
+    put(i.guild.id, "mod_log", channel.id)
+    await i.response.send_message(f"✅ سجل الادارة بقى في {channel.mention}", ephemeral=True)
+
+
+@tree.command(name="delwarn", description="Delete one warning by its id")
+@app_commands.default_permissions(moderate_members=True)
+@app_commands.guild_only()
+async def delwarn(i: discord.Interaction, id: int):
+    r = db.execute("SELECT * FROM warns WHERE guild=? AND id=?", (i.guild.id, id)).fetchone()
+    if not r:
+        return await i.response.send_message("❌ مفيش تحذير بالرقم ده.", ephemeral=True)
+    db.execute("DELETE FROM warns WHERE guild=? AND id=?", (i.guild.id, id))
+    db.commit()
+    n = await new_case(i.guild, "delwarn", r["user"], i.user.id, f"حذف تحذير #{id}: {r['reason']}")
+    await i.response.send_message(f"🧹 اتحذف التحذير #{id} (قضية #{n}).", ephemeral=True)
+
+
+@tree.command(name="clearwarns", description="Delete all warnings of a member")
+@app_commands.default_permissions(moderate_members=True)
+@app_commands.guild_only()
+async def clearwarns(i: discord.Interaction, member: discord.Member):
+    c = db.execute("DELETE FROM warns WHERE guild=? AND user=?", (i.guild.id, member.id)).rowcount
+    db.commit()
+    n = await new_case(i.guild, "delwarn", member.id, i.user.id, f"مسح كل التحذيرات ({c})")
+    await i.response.send_message(f"🧹 اتمسح {c} تحذير (قضية #{n}).", ephemeral=True)
 
 
 @tree.command(name="lock", description="Lock a channel for a set time (30m, 2h) or until you unlock it")
@@ -273,26 +512,8 @@ async def lock_list(i: discord.Interaction):
 @app_commands.default_permissions(moderate_members=True)
 @app_commands.guild_only()
 async def warn(i: discord.Interaction, member: discord.Member, reason: str = "-"):
-    e = can_act(i, member)
-    if e:
-        return await i.response.send_message(e, ephemeral=True)
-    db.execute("INSERT INTO warns(guild,user,mod,reason,ts) VALUES(?,?,?,?,?)", (i.guild.id, member.id, i.user.id, reason, now()))
-    db.commit()
-    n = db.execute("SELECT COUNT(*) c FROM warns WHERE guild=? AND user=?", (i.guild.id, member.id)).fetchone()["c"]
-    msg = tr(i.guild.id, f"⚠️ تم تحذير {member.mention} (تحذير رقم {n}). السبب: {reason}", f"⚠️ Warned {member.mention} (warning #{n}). Reason: {reason}")
-    cfg = get(i.guild.id, "warn_cfg")
-    if cfg and n >= cfg["count"]:
-        try:
-            if cfg["action"] == "mute":
-                await member.timeout(dt.timedelta(hours=cfg.get("hours", 1)))
-            elif cfg["action"] == "kick":
-                await member.kick(reason="warn escalation")
-            elif cfg["action"] == "ban":
-                await member.ban(reason="warn escalation")
-            msg += "\n" + tr(i.guild.id, f"🚨 عقوبة تلقائية: {cfg['action']}", f"🚨 Auto action: {cfg['action']}")
-        except discord.HTTPException:
-            msg += "\n" + tr(i.guild.id, "معرفتش أنفذ العقوبة (صلاحيات).", "Couldn't apply the action (permissions).")
-    await i.response.send_message(msg)
+    ok_, t = await mod_warn(i.guild, i.user, member, reason)
+    await i.response.send_message(t, ephemeral=not ok_)
 
 
 @tree.command(name="warn-config", description="Set automatic action after N warnings")
@@ -341,7 +562,7 @@ def cn(*keys):
 @tree.command(name="help", description="Show what N4BD can do")
 async def help_cmd(i: discord.Interaction):
     e = discord.Embed(title="N4BD | نبض", color=PURPLE, description="**إدارة. مستويات. اقتصاد. ذكاء اصطناعي.**")
-    e.add_field(name="🛡️ الإدارة", value=cn("ban", "unban", "kick", "mute", "unmute", "warn", "warnings", "jail", "unjail", "clear", "lock", "unlock", "lock-list"), inline=False)
+    e.add_field(name="🛡️ الإدارة", value=cn("ban", "unban", "kick", "mute", "unmute", "warn", "warnings", "jail", "unjail", "clear", "lock", "unlock", "lock-list", "case", "cases", "note", "tempbans", "modlog", "delwarn", "clearwarns"), inline=False)
     e.add_field(name="🤖 الحماية", value=cn("automod setup", "automod status", "automod toggle", "automod set", "automod whitelist", "automod raid-on", "automod raid-off"), inline=False)
     e.add_field(name="🏆 المستويات", value=cn("rank", "rankcard", "top", "levels settings", "levels config", "levels reward-add", "levels boost", "levels boost-role", "levels noxp", "levels set-xp"), inline=False)
     e.add_field(name="💰 النقاط والمتجر", value=cn("points", "transfer", "shop", "buy", "shop-add", "shop-remove"), inline=False)
@@ -385,7 +606,7 @@ async def warnings(i: discord.Interaction, member: discord.Member):
         return await i.response.send_message(tr(i.guild.id, "مفيش تحذيرات.", "No warnings."), ephemeral=True)
     em = discord.Embed(title=f"⚠️ {member}", color=GREEN)
     for r in rows:
-        em.add_field(name=f"#{r['id']} - <t:{r['ts']}:d>", value=f"{r['reason']}\n<@{r['mod']}>", inline=False)
+        em.add_field(name=f"#{r['id']} - <t:{r['ts']}:d>" + (f" (قضية #{r['case_num']})" if r["case_num"] else ""), value=f"{r['reason']}\n<@{r['mod']}>", inline=False)
     await i.response.send_message(embed=em, ephemeral=True)
 
 
@@ -419,7 +640,8 @@ async def jail(i: discord.Interaction, member: discord.Member, reason: str = Non
     db.commit()
     await member.remove_roles(*[discord.Object(x) for x in keep], reason="jail")
     await member.add_roles(role, reason=f"jail: {reason or '-'}")
-    await i.followup.send(tr(i.guild.id, f"🚔 تم سجن {member.mention}", f"🚔 Jailed {member.mention}"))
+    n_ = await new_case(i.guild, "jail", member.id, i.user.id, reason, dm_user=member)
+    await i.followup.send(f"🚔 تم سجن {member.mention} (قضية #{n_})")
 
 
 @tree.command(name="unjail", description="Release a jailed member")
@@ -436,7 +658,8 @@ async def unjail(i: discord.Interaction, member: discord.Member):
     await member.add_roles(*[discord.Object(x) for x in json.loads(r["roles"])], reason="unjail")
     db.execute("DELETE FROM jails WHERE guild=? AND user=?", (i.guild.id, member.id))
     db.commit()
-    await i.followup.send(tr(i.guild.id, f"✅ تم الإفراج عن {member.mention}", f"✅ Released {member.mention}"))
+    n_ = await new_case(i.guild, "unjail", member.id, i.user.id, "-")
+    await i.followup.send(f"✅ تم الإفراج عن {member.mention} (قضية #{n_})")
 
 
 @tree.command(name="clear", description="Bulk delete messages from a channel")
@@ -2793,6 +3016,10 @@ async def background():
         except Exception as e:
             print("giveaway error", e)
     try:
+        await tempban_check()
+    except Exception as e:
+        print("tempban error", e)
+    try:
         await t_idle_check()
     except Exception as e:
         print("ticket idle error", e)
@@ -2800,6 +3027,13 @@ async def background():
 
 # ================================================================ ARABIC COMMAND NAMES
 AR_CMDS = {
+ "case": ("قضية", "عرض قضية ادارية برقمها"),
+ "cases": ("القضايا", "سجل العقوبات بتاع عضو"),
+ "note": ("ملاحظة", "اضافة ملاحظة خاصة بالطاقم عن عضو"),
+ "tempbans": ("المحظورين_مؤقتا", "عرض الحظر المؤقت الشغال"),
+ "modlog": ("قناة_الادارة", "تحديد روم سجل القضايا"),
+ "delwarn": ("حذف_تحذير", "حذف تحذير برقمه"),
+ "clearwarns": ("مسح_التحذيرات", "مسح كل تحذيرات عضو"),
  "balance": ("رصيد", "عرض رصيد العملات"),
  "daily": ("يومي", "استلام المكافأة اليومية"),
  "work": ("عمل", "اشتغل واكسب عملات"),
@@ -2900,6 +3134,7 @@ AR_CMDS = {
  "welcome": ("رسالة_الترحيب", "ضبط رسالة الترحيب"),
 }
 AR_PARAMS = {
+ "case_num": ("رقم_القضية", "رقم القضية"), "delete_days": ("ايام_مسح_الرسايل", "مسح رسايله من اخر كام يوم (0-7)"),
  "bet": ("الرهان", "قيمة الرهان (اقل حاجة 10)"), "side": ("الجهة", "صورة ولا كتابة"),
  "member": ("العضو", "العضو"), "reason": ("السبب", "السبب"), "channel": ("الروم", "الروم"), "role": ("الرتبة", "الرتبة"),
  "role1": ("الرتبة_1", "الرتبة الاولى"), "role2": ("الرتبة_2", "الرتبة الثانية"), "role3": ("الرتبة_3", "الرتبة الثالثة"),

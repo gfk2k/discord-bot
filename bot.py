@@ -116,6 +116,15 @@ class Bot(discord.Client):
 
     async def on_ready(self):
         print("ready as", self.user)
+        for g in self.guilds:
+            try:
+                await inv_snapshot(g)
+            except Exception as e:
+                print("invite snapshot error", e)
+            for vc in g.voice_channels:
+                for mm in vc.members:
+                    if not mm.bot:
+                        voice_start.setdefault((g.id, mm.id), time.time())
 
 
 bot = Bot()
@@ -1486,6 +1495,175 @@ async def lv_sync(i: discord.Interaction):
     await i.followup.send(f"✅ راجعت {n} عضو.", ephemeral=True)
 
 
+# ================================================================ INVITE TRACKER + ACTIVITY STATS
+db.executescript("""
+CREATE TABLE IF NOT EXISTS invjoins(guild INTEGER, user INTEGER, inviter INTEGER, code TEXT, ts INTEGER, left INTEGER DEFAULT 0, fake INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS act(guild INTEGER, day TEXT, user INTEGER, channel INTEGER, msgs INTEGER DEFAULT 0, PRIMARY KEY(guild,day,user,channel));
+CREATE TABLE IF NOT EXISTS vact(guild INTEGER, day TEXT, user INTEGER, secs INTEGER DEFAULT 0, PRIMARY KEY(guild,day,user));
+CREATE TABLE IF NOT EXISTS jl(guild INTEGER, day TEXT, joins INTEGER DEFAULT 0, leaves INTEGER DEFAULT 0, PRIMARY KEY(guild,day));
+""")
+db.commit()
+inv_cache = {}   # guild -> {code: (uses, inviter_id)}
+voice_start = {}  # (guild,user) -> ts
+
+
+def today():
+    return dt.datetime.utcnow().strftime("%Y-%m-%d")
+
+
+def day_ago(n):
+    return (dt.datetime.utcnow() - dt.timedelta(days=n)).strftime("%Y-%m-%d")
+
+
+async def inv_snapshot(guild):
+    try:
+        invs = await guild.invites()
+    except (discord.Forbidden, discord.HTTPException):
+        return None
+    d = {i.code: (i.uses or 0, i.inviter.id if i.inviter else 0) for i in invs}
+    inv_cache[guild.id] = d
+    return d
+
+
+@bot.event
+async def on_invite_create(inv):
+    inv_cache.setdefault(inv.guild.id, {})[inv.code] = (inv.uses or 0, inv.inviter.id if inv.inviter else 0)
+
+
+@bot.event
+async def on_invite_delete(inv):
+    pass  # keep the cached entry so a last-use join can still be matched
+
+
+async def inv_track_join(m: discord.Member):
+    g = m.guild
+    old = inv_cache.get(g.id)
+    new = await inv_snapshot(g)
+    inviter, code = 0, ""
+    if old is not None and new is not None:
+        hit = [(c, v) for c, v in new.items() if v[0] > old.get(c, (0, 0))[0]]
+        if not hit:
+            gone = [c for c in old if c not in new]
+            if len(gone) == 1:
+                hit = [(gone[0], old[gone[0]])]
+        if len(hit) == 1:
+            code, inviter = hit[0][0], hit[0][1][1]
+    fake = 1 if (discord.utils.utcnow() - m.created_at).days < 3 else 0
+    db.execute("DELETE FROM invjoins WHERE guild=? AND user=?", (g.id, m.id))
+    db.execute("INSERT INTO invjoins(guild,user,inviter,code,ts,fake) VALUES(?,?,?,?,?,?)", (g.id, m.id, inviter, code, now(), fake))
+    db.execute("INSERT OR IGNORE INTO jl(guild,day) VALUES(?,?)", (g.id, today()))
+    db.execute("UPDATE jl SET joins=joins+1 WHERE guild=? AND day=?", (g.id, today()))
+    db.commit()
+    who = f"<@{inviter}>" if inviter else "مش معروف (رابط مخصص/ديسكفري)"
+    await lg(g, "members", log_embed("📨 Invite used", f"{m.mention} دخل بدعوة {who}" + (f" (`{code}`)" if code else "")))
+
+
+def inv_track_leave(m):
+    db.execute("UPDATE invjoins SET left=1 WHERE guild=? AND user=?", (m.guild.id, m.id))
+    db.execute("INSERT OR IGNORE INTO jl(guild,day) VALUES(?,?)", (m.guild.id, today()))
+    db.execute("UPDATE jl SET leaves=leaves+1 WHERE guild=? AND day=?", (m.guild.id, today()))
+    db.commit()
+
+
+def act_msg(m: discord.Message):
+    db.execute("INSERT OR IGNORE INTO act(guild,day,user,channel) VALUES(?,?,?,?)", (m.guild.id, today(), m.author.id, m.channel.id))
+    db.execute("UPDATE act SET msgs=msgs+1 WHERE guild=? AND day=? AND user=? AND channel=?", (m.guild.id, today(), m.author.id, m.channel.id))
+    db.commit()
+
+
+def voice_flush(guild_id, user_id):
+    t0 = voice_start.pop((guild_id, user_id), None)
+    if t0:
+        secs = int(time.time() - t0)
+        if secs > 0:
+            db.execute("INSERT OR IGNORE INTO vact(guild,day,user) VALUES(?,?,?)", (guild_id, today(), user_id))
+            db.execute("UPDATE vact SET secs=secs+? WHERE guild=? AND day=? AND user=?", (secs, guild_id, today(), user_id))
+            db.commit()
+
+
+def inv_counts(gid, uid):
+    r = db.execute("SELECT COUNT(*) t, COALESCE(SUM(left),0) l, COALESCE(SUM(fake),0) f FROM invjoins WHERE guild=? AND inviter=?", (gid, uid)).fetchone()
+    return r["t"], r["l"], r["f"], r["t"] - r["l"] - r["f"]
+
+
+@tree.command(name="invites", description="Show how many people a member invited")
+@app_commands.guild_only()
+async def invites_cmd(i: discord.Interaction, member: discord.Member = None):
+    m = member or i.user
+    t, l, f, real = inv_counts(i.guild.id, m.id)
+    e = discord.Embed(title=f"📨 {m.display_name}", color=PURPLE, description=f"✅ الفعلي: **{max(real, 0)}**\nإجمالي الدخول: {t}\nخرجوا: {l}\nحسابات جديدة (أقل من 3 أيام): {f}")
+    await i.response.send_message(embed=e)
+
+
+@tree.command(name="invited-by", description="Who invited this member?")
+@app_commands.guild_only()
+async def invited_by(i: discord.Interaction, member: discord.Member):
+    r = db.execute("SELECT inviter,code,ts FROM invjoins WHERE guild=? AND user=?", (i.guild.id, member.id)).fetchone()
+    if not r or not r["inviter"]:
+        return await i.response.send_message("مش معروف مين دعاه.", ephemeral=True)
+    await i.response.send_message(f"{member.mention} اتدعى بواسطة <@{r['inviter']}> (`{r['code']}`) <t:{r['ts']}:R>", allowed_mentions=discord.AllowedMentions.none())
+
+
+@tree.command(name="invite-top", description="Top inviters")
+@app_commands.guild_only()
+async def invite_top(i: discord.Interaction):
+    rows = db.execute("SELECT inviter, COUNT(*)-SUM(left)-SUM(fake) n FROM invjoins WHERE guild=? AND inviter!=0 GROUP BY inviter ORDER BY n DESC LIMIT 10", (i.guild.id,)).fetchall()
+    if not rows:
+        return await i.response.send_message("لسه مفيش بيانات دعوات. التتبع بيبدأ من لما البوت اشتغل بالميزة دي.", ephemeral=True)
+    med = ["🥇", "🥈", "🥉"] + ["▫️"] * 7
+    await i.response.send_message(embed=discord.Embed(title="📨 Top inviters", color=PURPLE, description="\n".join(f"{med[n]} <@{r['inviter']}> - **{max(r['n'], 0)}**" for n, r in enumerate(rows))), allowed_mentions=discord.AllowedMentions.none())
+
+
+def fmt_secs(s):
+    return f"{s // 3600}h {(s % 3600) // 60}m"
+
+
+@tree.command(name="stats", description="Activity stats for you or a member")
+@app_commands.guild_only()
+async def stats_cmd(i: discord.Interaction, member: discord.Member = None):
+    m = member or i.user
+    g = i.guild.id
+    if (g, m.id) in voice_start:
+        voice_flush(g, m.id)
+        voice_start[(g, m.id)] = time.time()
+    def msgs(n):
+        return db.execute("SELECT COALESCE(SUM(msgs),0) c FROM act WHERE guild=? AND user=? AND day>=?", (g, m.id, day_ago(n))).fetchone()["c"]
+    def vs(n):
+        return db.execute("SELECT COALESCE(SUM(secs),0) c FROM vact WHERE guild=? AND user=? AND day>=?", (g, m.id, day_ago(n))).fetchone()["c"]
+    chans = db.execute("SELECT channel, SUM(msgs) n FROM act WHERE guild=? AND user=? AND day>=? GROUP BY channel ORDER BY n DESC LIMIT 3", (g, m.id, day_ago(30))).fetchall()
+    top = "\n".join(f"<#{r['channel']}> - {r['n']}" for r in chans) or "-"
+    e = discord.Embed(title=f"📊 {m.display_name}", color=PURPLE)
+    e.add_field(name="الرسائل", value=f"اليوم: {msgs(0)}\n7 أيام: {msgs(6)}\n30 يوم: {msgs(29)}")
+    e.add_field(name="الصوت", value=f"اليوم: {fmt_secs(vs(0))}\n7 أيام: {fmt_secs(vs(6))}\n30 يوم: {fmt_secs(vs(29))}")
+    e.add_field(name="أكتر رومات (30 يوم)", value=top, inline=False)
+    await i.response.send_message(embed=e)
+
+
+@tree.command(name="serverstats", description="Server activity overview (last 7 days)")
+@app_commands.guild_only()
+async def serverstats(i: discord.Interaction):
+    g = i.guild.id
+    for (gg, u) in list(voice_start):
+        if gg == g:
+            voice_flush(g, u)
+            voice_start[(g, u)] = time.time()
+    d7 = day_ago(6)
+    days = db.execute("SELECT day, SUM(msgs) n FROM act WHERE guild=? AND day>=? GROUP BY day ORDER BY day", (g, d7)).fetchall()
+    mx = max([r["n"] for r in days], default=1)
+    chart = "\n".join(f"`{r['day'][5:]}` {bar(r['n'] / mx, 10)} {r['n']}" for r in days) or "-"
+    tc = db.execute("SELECT user, SUM(msgs) n FROM act WHERE guild=? AND day>=? GROUP BY user ORDER BY n DESC LIMIT 5", (g, d7)).fetchall()
+    tv = db.execute("SELECT user, SUM(secs) n FROM vact WHERE guild=? AND day>=? GROUP BY user ORDER BY n DESC LIMIT 5", (g, d7)).fetchall()
+    ch = db.execute("SELECT channel, SUM(msgs) n FROM act WHERE guild=? AND day>=? GROUP BY channel ORDER BY n DESC LIMIT 5", (g, d7)).fetchall()
+    jl_ = db.execute("SELECT COALESCE(SUM(joins),0) j, COALESCE(SUM(leaves),0) l FROM jl WHERE guild=? AND day>=?", (g, d7)).fetchone()
+    e = discord.Embed(title=f"📈 {i.guild.name}", color=PURPLE)
+    e.add_field(name="رسائل آخر 7 أيام", value=chart, inline=False)
+    e.add_field(name="أنشط أعضاء", value="\n".join(f"<@{r['user']}> {r['n']}" for r in tc) or "-")
+    e.add_field(name="أكتر صوت", value="\n".join(f"<@{r['user']}> {fmt_secs(r['n'])}" for r in tv) or "-")
+    e.add_field(name="أنشط رومات", value="\n".join(f"<#{r['channel']}> {r['n']}" for r in ch) or "-", inline=False)
+    e.add_field(name="الأعضاء", value=f"دخول: {jl_['j']} | خروج: {jl_['l']} | الإجمالي: {i.guild.member_count}", inline=False)
+    await i.response.send_message(embed=e, allowed_mentions=discord.AllowedMentions.none())
+
+
 # ================================================================ EVENTS
 @bot.event
 async def on_interaction(i: discord.Interaction):
@@ -1691,6 +1869,7 @@ async def on_message(m: discord.Message):
         return
     if await automod(m):
         return
+    act_msg(m)
     g = m.guild.id
     sid = get(g, "suggest")
     if sid and m.channel.id == sid and m.content:
@@ -1713,6 +1892,10 @@ async def on_message(m: discord.Message):
 @bot.event
 async def on_member_join(m: discord.Member):
     await raid_check(m)
+    try:
+        await inv_track_join(m)
+    except Exception as e:
+        print('invite track error', e)
     w = get(m.guild.id, "welcome")
     if w and w["on"] and (ch := m.guild.get_channel(w["ch"])):
         await ch.send(fmt(w["msg"], m))
@@ -1732,6 +1915,7 @@ async def on_member_remove(m: discord.Member):
     w = get(m.guild.id, "leave")
     if w and w["on"] and (ch := m.guild.get_channel(w["ch"])):
         await ch.send(fmt(w["msg"], m))
+    inv_track_leave(m)
     await lg(m.guild, "members", log_embed("➖ Member left", f"{m} ({m.id})"))
 
 
@@ -1844,6 +2028,10 @@ async def on_guild_channel_update(a, b):
 async def on_voice_state_update(m, a, b):
     if m.bot or a.channel == b.channel:
         return
+    if a.channel is not None:
+        voice_flush(m.guild.id, m.id)
+    if b.channel is not None:
+        voice_start[(m.guild.id, m.id)] = time.time()
     if a.channel is None:
         t = f"🔊 دخل {b.channel.mention}"
     elif b.channel is None:

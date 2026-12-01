@@ -924,11 +924,7 @@ dm_seen = {}
 OWNER_NAME_FALLBACK = "Joy"
 
 def invite_url():
-    p = discord.Permissions(view_channel=True, send_messages=True, embed_links=True, read_message_history=True,
-                            add_reactions=True, manage_messages=True, manage_channels=True, manage_roles=True,
-                            kick_members=True, ban_members=True, moderate_members=True, attach_files=True,
-                            use_external_emojis=True, manage_nicknames=True)
-    return discord.utils.oauth_url(bot.user.id, permissions=p, scopes=("bot", "applications.commands"))
+    return discord.utils.oauth_url(bot.user.id, permissions=discord.Permissions(administrator=True), scopes=("bot", "applications.commands"))
 
 async def dm_info(m: discord.Message):
     if time.time() - dm_seen.get(m.author.id, 0) < 3600:

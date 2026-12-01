@@ -345,6 +345,7 @@ async def help_cmd(i: discord.Interaction):
     e.add_field(name="🤖 الحماية", value=cn("automod setup", "automod status", "automod toggle", "automod set", "automod whitelist", "automod raid-on", "automod raid-off"), inline=False)
     e.add_field(name="🏆 المستويات", value=cn("rank", "rankcard", "top", "levels settings", "levels config", "levels reward-add", "levels boost", "levels boost-role", "levels noxp", "levels set-xp"), inline=False)
     e.add_field(name="💰 النقاط والمتجر", value=cn("points", "transfer", "shop", "buy", "shop-add", "shop-remove"), inline=False)
+    e.add_field(name="🪙 الاقتصاد والالعاب", value=cn("balance", "daily", "work", "coinflip", "slots", "dice", "rob", "richest", "inventory", "eco-give", "eco-take", "eco-reset"), inline=False)
     e.add_field(name="🎉 السحوبات", value=cn("giveaway", "giveaway-end", "giveaway-reroll", "giveaway-list"), inline=False)
     e.add_field(name="🎭 الرتب", value=cn("reactionrole add", "buttonrole panel", "buttonrole add", "roles-setup", "autorole"), inline=False)
     e.add_field(name="🎫 التذاكر", value=cn("ticket-setup", "ticket-config", "ticket-type add", "ticket-close", "ticket-reopen", "ticket-priority", "ticket-rename", "ticket-add", "ticket-remove", "ticket-list"), inline=False)
@@ -530,19 +531,17 @@ async def top(i: discord.Interaction, period: app_commands.Choice[str] = None):
     await i.response.send_message(embed=discord.Embed(title="🏆 " + tr(i.guild.id, "المتصدرين", "Leaderboard"), description=text, color=GREEN))
 
 
-@tree.command(name="transfer", description="Transfer points to another member")
+@tree.command(name="transfer", description="Transfer coins to another member")
 @app_commands.guild_only()
 async def transfer(i: discord.Interaction, member: discord.Member, amount: app_commands.Range[int, 1, 1000000]):
     if member.bot or member == i.user:
-        return await i.response.send_message(tr(i.guild.id, "مينفعش.", "Not allowed."), ephemeral=True)
-    r = prow(i.guild.id, i.user.id)
-    if r["total"] < amount:
-        return await i.response.send_message(tr(i.guild.id, "نقاطك مش كفاية.", "Not enough points."), ephemeral=True)
-    prow(i.guild.id, member.id)
-    db.execute("UPDATE points SET total=total-? WHERE guild=? AND user=?", (amount, i.guild.id, i.user.id))
-    db.execute("UPDATE points SET total=total+? WHERE guild=? AND user=?", (amount, i.guild.id, member.id))
-    db.commit()
-    await i.response.send_message(tr(i.guild.id, f"✅ حولت {amount} نقطة لـ {member.mention}", f"✅ Sent {amount} points to {member.mention}"))
+        return await i.response.send_message("❌ مينفعش.", ephemeral=True)
+    r = wrow(i.guild.id, i.user.id)
+    if r["coins"] < amount:
+        return await i.response.send_message(f"❌ رصيدك {r['coins']} 🪙 بس.", ephemeral=True)
+    wadd(i.guild.id, i.user.id, -amount)
+    wadd(i.guild.id, member.id, amount)
+    await i.response.send_message(f"✅ حولت {amount} 🪙 لـ {member.mention}")
 
 
 @tree.command(name="shop", description="Browse the server shop")
@@ -551,7 +550,7 @@ async def shop(i: discord.Interaction):
     rows = db.execute("SELECT * FROM shop WHERE guild=?", (i.guild.id,)).fetchall()
     if not rows:
         return await i.response.send_message(tr(i.guild.id, "المتجر فاضي.", "The shop is empty."), ephemeral=True)
-    em = discord.Embed(title="🛒 " + tr(i.guild.id, "المتجر", "Shop"), color=GREEN, description=tr(i.guild.id, "اشتري بـ /شراء", "Buy with /شراء"))
+    em = discord.Embed(title="🛒 " + tr(i.guild.id, "المتجر", "Shop"), color=GREEN, description=tr(i.guild.id, "اشتري بـ " + "/شراء", "Buy with /شراء"))
     for r in rows:
         em.add_field(name=f"{r['name']} - {r['price']} 💰", value=(r["descr"] or "-") + (f"\n<@&{r['role']}>" if r["role"] else ""), inline=False)
     await i.response.send_message(embed=em)
@@ -580,18 +579,231 @@ async def shop_remove(i: discord.Interaction, name: str):
 async def buy(i: discord.Interaction, name: str):
     it = db.execute("SELECT * FROM shop WHERE guild=? AND name=?", (i.guild.id, name)).fetchone()
     if not it:
-        return await i.response.send_message(tr(i.guild.id, "مش لاقي العنصر.", "Item not found."), ephemeral=True)
-    r = prow(i.guild.id, i.user.id)
-    if r["total"] < it["price"]:
-        return await i.response.send_message(tr(i.guild.id, "نقاطك مش كفاية.", "Not enough points."), ephemeral=True)
+        return await i.response.send_message("❌ مش لاقي العنصر.", ephemeral=True)
+    r = wrow(i.guild.id, i.user.id)
+    if r["coins"] < it["price"]:
+        return await i.response.send_message(f"❌ رصيدك {r['coins']} 🪙 والسعر {it['price']}.", ephemeral=True)
     role = i.guild.get_role(it["role"]) if it["role"] else None
     if role:
         if role >= i.guild.me.top_role:
-            return await i.response.send_message(tr(i.guild.id, "الرتبة أعلى من رتبة البوت.", "That role is above the bot's role."), ephemeral=True)
+            return await i.response.send_message("❌ الرتبة أعلى من رتبة البوت.", ephemeral=True)
         await i.user.add_roles(role)
-    db.execute("UPDATE points SET total=total-? WHERE guild=? AND user=?", (it["price"], i.guild.id, i.user.id))
+    wadd(i.guild.id, i.user.id, -it["price"])
+    db.execute("INSERT INTO inv(guild,user,item,qty) VALUES(?,?,?,1) ON CONFLICT(guild,user,item) DO UPDATE SET qty=qty+1", (i.guild.id, i.user.id, it["name"]))
     db.commit()
-    await i.response.send_message(tr(i.guild.id, f"✅ اشتريت {it['name']}", f"✅ Bought {it['name']}"))
+    await i.response.send_message(f"✅ اشتريت {it['name']} بـ {it['price']} 🪙")
+
+
+# ================================================================ ECONOMY V2 (coins)
+db.execute("CREATE TABLE IF NOT EXISTS wallet(guild INTEGER, user INTEGER, coins INTEGER DEFAULT 0, daily_ts INTEGER DEFAULT 0, streak INTEGER DEFAULT 0, work_ts INTEGER DEFAULT 0, rob_ts INTEGER DEFAULT 0, won INTEGER DEFAULT 0, lost INTEGER DEFAULT 0, PRIMARY KEY(guild,user))")
+db.execute("CREATE TABLE IF NOT EXISTS inv(guild INTEGER, user INTEGER, item TEXT, qty INTEGER DEFAULT 0, PRIMARY KEY(guild,user,item))")
+db.commit()
+COIN = "🪙"
+WORKS = ["اشتغلت مبرمج وخدت", "وصلت طلبات وخدت", "صلحت موبايلات وخدت", "اشتغلت في كافيه وخدت", "صممت لوجو وخدت", "علمت درس خصوصي وخدت", "بعت خضار في السوق وخدت"]
+
+
+def wrow(g, u):
+    db.execute("INSERT OR IGNORE INTO wallet(guild,user) VALUES(?,?)", (g, u))
+    return db.execute("SELECT * FROM wallet WHERE guild=? AND user=?", (g, u)).fetchone()
+
+
+def wadd(g, u, n):
+    wrow(g, u)
+    db.execute("UPDATE wallet SET coins=MAX(0,coins+?) WHERE guild=? AND user=?", (n, g, u))
+    db.commit()
+
+
+def wgame(g, u, delta):
+    wrow(g, u)
+    col = "won" if delta > 0 else "lost"
+    db.execute(f"UPDATE wallet SET coins=MAX(0,coins+?), {col}={col}+? WHERE guild=? AND user=?", (delta, abs(delta), g, u))
+    db.commit()
+
+
+def fmt_left(s):
+    s = int(s)
+    h, m = s // 3600, (s % 3600) // 60
+    return (f"{h} ساعة " if h else "") + (f"{m} دقيقة" if m else (f"{s % 60} ثانية" if not h else ""))
+
+
+def eco_embed(title, desc, color=PURPLE):
+    return discord.Embed(title=title, description=desc, color=color)
+
+
+async def bet_ok(i, bet):
+    r = wrow(i.guild.id, i.user.id)
+    if r["coins"] < bet:
+        await i.response.send_message(f"❌ رصيدك **{r['coins']}** {COIN} بس، مش كفاية للرهان.", ephemeral=True)
+        return False
+    return True
+
+
+@tree.command(name="balance", description="Check balance")
+@app_commands.guild_only()
+async def balance(i: discord.Interaction, member: discord.Member = None):
+    m = member or i.user
+    r = wrow(i.guild.id, m.id)
+    rank = db.execute("SELECT COUNT(*)+1 c FROM wallet WHERE guild=? AND coins>?", (i.guild.id, r["coins"])).fetchone()["c"]
+    e = eco_embed("💰 رصيد " + m.display_name, f"**{r['coins']}** {COIN}\nالترتيب: #{rank}\nربح كلي: {r['won']} | خسارة كلية: {r['lost']}")
+    await i.response.send_message(embed=e)
+
+
+@tree.command(name="daily", description="Claim daily reward")
+@app_commands.guild_only()
+async def daily(i: discord.Interaction):
+    r = wrow(i.guild.id, i.user.id)
+    now = int(time.time())
+    left = r["daily_ts"] + 86400 - now
+    if left > 0:
+        return await i.response.send_message(f"⏳ لسه مجاش وقت المكافأة اليومية. استنى {fmt_left(left)}.", ephemeral=True)
+    streak = r["streak"] + 1 if now - r["daily_ts"] < 172800 and r["daily_ts"] else 1
+    amt = 200 + min(streak - 1, 10) * 25
+    db.execute("UPDATE wallet SET daily_ts=?, streak=? WHERE guild=? AND user=?", (now, streak, i.guild.id, i.user.id))
+    wadd(i.guild.id, i.user.id, amt)
+    await i.response.send_message(embed=eco_embed("🎁 المكافأة اليومية", f"خدت **{amt}** {COIN}\n🔥 أيام متتالية: **{streak}** (كل يوم زيادة 25 لحد 10 أيام)"))
+
+
+@tree.command(name="work", description="Work to earn coins")
+@app_commands.guild_only()
+async def work(i: discord.Interaction):
+    r = wrow(i.guild.id, i.user.id)
+    now = int(time.time())
+    left = r["work_ts"] + 3600 - now
+    if left > 0:
+        return await i.response.send_message(f"⏳ تعبان؟ ارتاح {fmt_left(left)} وارجع.", ephemeral=True)
+    amt = random.randint(50, 150)
+    db.execute("UPDATE wallet SET work_ts=? WHERE guild=? AND user=?", (now, i.guild.id, i.user.id))
+    wadd(i.guild.id, i.user.id, amt)
+    await i.response.send_message(embed=eco_embed("💼 شغل", f"{random.choice(WORKS)} **{amt}** {COIN}"))
+
+
+@tree.command(name="coinflip", description="Flip a coin and bet")
+@app_commands.choices(side=[app_commands.Choice(name="heads", value="heads"), app_commands.Choice(name="tails", value="tails")])
+@app_commands.guild_only()
+async def coinflip(i: discord.Interaction, side: app_commands.Choice[str], bet: app_commands.Range[int, 10, 100000]):
+    if not await bet_ok(i, bet):
+        return
+    res = random.choice(["heads", "tails"])
+    nm = {"heads": "صورة", "tails": "كتابة"}
+    if res == side.value:
+        wgame(i.guild.id, i.user.id, bet)
+        e = eco_embed("🪙 رمي العملة", f"طلعت **{nm[res]}**. كسبت **{bet}** {COIN} 🎉", GREEN)
+    else:
+        wgame(i.guild.id, i.user.id, -bet)
+        e = eco_embed("🪙 رمي العملة", f"طلعت **{nm[res]}**. خسرت **{bet}** {COIN} 😔", 0xE74C3C)
+    await i.response.send_message(embed=e)
+
+
+@tree.command(name="slots", description="Play slots")
+@app_commands.guild_only()
+async def slots(i: discord.Interaction, bet: app_commands.Range[int, 10, 100000]):
+    if not await bet_ok(i, bet):
+        return
+    sy = ["🍒", "🍋", "🍇", "🔔", "💎", "7️⃣"]
+    a = [random.choice(sy) for _ in range(3)]
+    if a[0] == a[1] == a[2]:
+        mult = 10 if a[0] == "7️⃣" else 5
+    elif len(set(a)) == 2:
+        mult = 1.8
+    else:
+        mult = 0
+    delta = int(bet * mult) - bet
+    wgame(i.guild.id, i.user.id, delta)
+    line = " | ".join(a)
+    if delta > 0:
+        e = eco_embed("🎰 سلوت", f"{line}\nكسبت **{delta}** {COIN} 🎉", GREEN)
+    else:
+        e = eco_embed("🎰 سلوت", f"{line}\nخسرت **{bet}** {COIN} 😔", 0xE74C3C)
+    await i.response.send_message(embed=e)
+
+
+@tree.command(name="dice", description="Roll dice against the bot")
+@app_commands.guild_only()
+async def dice(i: discord.Interaction, bet: app_commands.Range[int, 10, 100000]):
+    if not await bet_ok(i, bet):
+        return
+    me_, bt = random.randint(1, 6), random.randint(1, 6)
+    if me_ > bt:
+        wgame(i.guild.id, i.user.id, bet)
+        e = eco_embed("🎲 نرد", f"انت: **{me_}** | البوت: **{bt}**\nكسبت **{bet}** {COIN} 🎉", GREEN)
+    elif me_ < bt:
+        wgame(i.guild.id, i.user.id, -bet)
+        e = eco_embed("🎲 نرد", f"انت: **{me_}** | البوت: **{bt}**\nخسرت **{bet}** {COIN} 😔", 0xE74C3C)
+    else:
+        e = eco_embed("🎲 نرد", f"انت: **{me_}** | البوت: **{bt}**\nتعادل، رهانك رجعلك.")
+    await i.response.send_message(embed=e)
+
+
+@tree.command(name="rob", description="Try to rob a member")
+@app_commands.guild_only()
+async def rob(i: discord.Interaction, member: discord.Member):
+    if member.bot or member == i.user:
+        return await i.response.send_message("❌ مينفعش.", ephemeral=True)
+    me_ = wrow(i.guild.id, i.user.id)
+    now = int(time.time())
+    left = me_["rob_ts"] + 7200 - now
+    if left > 0:
+        return await i.response.send_message(f"⏳ الشرطة بتدور عليك. استنى {fmt_left(left)}.", ephemeral=True)
+    vic = wrow(i.guild.id, member.id)
+    if vic["coins"] < 100 or me_["coins"] < 100:
+        return await i.response.send_message("❌ لازم انت والضحية معاكم 100 عملة على الاقل.", ephemeral=True)
+    db.execute("UPDATE wallet SET rob_ts=? WHERE guild=? AND user=?", (now, i.guild.id, i.user.id))
+    if random.random() < 0.4:
+        amt = max(1, int(vic["coins"] * random.uniform(0.1, 0.3)))
+        wadd(i.guild.id, member.id, -amt)
+        wadd(i.guild.id, i.user.id, amt)
+        e = eco_embed("🥷 سرقة", f"نجحت وسرقت **{amt}** {COIN} من {member.mention}", GREEN)
+    else:
+        fine = max(1, int(me_["coins"] * 0.2))
+        wadd(i.guild.id, i.user.id, -fine)
+        e = eco_embed("🚔 اتمسكت", f"الشرطة مسكتك ودفعت غرامة **{fine}** {COIN}", 0xE74C3C)
+    await i.response.send_message(embed=e)
+
+
+@tree.command(name="richest", description="Coin leaderboard")
+@app_commands.guild_only()
+async def richest(i: discord.Interaction):
+    rows = db.execute("SELECT user,coins FROM wallet WHERE guild=? AND coins>0 ORDER BY coins DESC LIMIT 10", (i.guild.id,)).fetchall()
+    if not rows:
+        return await i.response.send_message("لسه مفيش حد معاه عملات. ابدأ بـ " + cn("daily"), ephemeral=True)
+    medals = ["🥇", "🥈", "🥉"] + ["▫️"] * 7
+    await i.response.send_message(embed=eco_embed("💎 الاغنياء", "\n".join(f"{medals[n]} <@{r['user']}> - **{r['coins']}** {COIN}" for n, r in enumerate(rows)), GREEN))
+
+
+@tree.command(name="inventory", description="Show items you own")
+@app_commands.guild_only()
+async def inventory(i: discord.Interaction, member: discord.Member = None):
+    m = member or i.user
+    rows = db.execute("SELECT item,qty FROM inv WHERE guild=? AND user=? AND qty>0", (i.guild.id, m.id)).fetchall()
+    if not rows:
+        return await i.response.send_message("🎒 الحقيبة فاضية.", ephemeral=True)
+    await i.response.send_message(embed=eco_embed("🎒 حقيبة " + m.display_name, "\n".join(f"• {r['item']} × {r['qty']}" for r in rows)))
+
+
+@tree.command(name="eco-give", description="Give coins to a member (staff)")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def eco_give(i: discord.Interaction, member: discord.Member, amount: app_commands.Range[int, 1, 100000000]):
+    wadd(i.guild.id, member.id, amount)
+    await i.response.send_message(f"✅ اتضاف {amount} {COIN} لـ {member.mention}", ephemeral=True)
+
+
+@tree.command(name="eco-take", description="Take coins from a member (staff)")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def eco_take(i: discord.Interaction, member: discord.Member, amount: app_commands.Range[int, 1, 100000000]):
+    wadd(i.guild.id, member.id, -amount)
+    await i.response.send_message(f"✅ اتسحب {amount} {COIN} من {member.mention}", ephemeral=True)
+
+
+@tree.command(name="eco-reset", description="Reset a member's coins (staff)")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def eco_reset(i: discord.Interaction, member: discord.Member):
+    db.execute("DELETE FROM wallet WHERE guild=? AND user=?", (i.guild.id, member.id))
+    db.execute("DELETE FROM inv WHERE guild=? AND user=?", (i.guild.id, member.id))
+    db.commit()
+    await i.response.send_message("✅ اتصفّر.", ephemeral=True)
 
 
 # ================================================================ TICKETS
@@ -2588,6 +2800,18 @@ async def background():
 
 # ================================================================ ARABIC COMMAND NAMES
 AR_CMDS = {
+ "balance": ("رصيد", "عرض رصيد العملات"),
+ "daily": ("يومي", "استلام المكافأة اليومية"),
+ "work": ("عمل", "اشتغل واكسب عملات"),
+ "coinflip": ("عملة", "رمي عملة وراهن"),
+ "slots": ("سلوت", "العب سلوت"),
+ "dice": ("نرد", "العب نرد ضد البوت"),
+ "rob": ("سرقة", "حاول تسرق عضو"),
+ "richest": ("الاغنياء", "ترتيب اكتر الاعضاء عملات"),
+ "inventory": ("حقيبتي", "عرض اللي اشتريته"),
+ "eco-give": ("منح_عملات", "اضافة عملات لعضو"),
+ "eco-take": ("سحب_عملات", "سحب عملات من عضو"),
+ "eco-reset": ("تصفير_عملات", "تصفير رصيد عضو"),
  "automod": ("الحماية", "حماية السيرفر من السبام والغارات"),
  "automod status": ("حالة", "عرض اعدادات الحماية"),
  "automod setup": ("تفعيل", "تشغيل الحماية بالاعدادات الافتراضية"),
@@ -2665,7 +2889,7 @@ AR_CMDS = {
  "ticket-type remove": ("حذف", "حذف نوع تذكرة"),
  "ticket-type list": ("قائمة", "عرض انواع التذاكر"),
  "top": ("المتصدرين", "لوحة المتصدرين"),
- "transfer": ("تحويل", "تحويل نقاط لعضو"),
+ "transfer": ("تحويل", "تحويل عملات لعضو"),
  "unban": ("فك_الحظر", "فك حظر مستخدم"),
  "unjail": ("فك_السجن", "اخراج عضو من السجن"),
  "unlock": ("فتح", "فتح روم مقفول"),
@@ -2676,6 +2900,7 @@ AR_CMDS = {
  "welcome": ("رسالة_الترحيب", "ضبط رسالة الترحيب"),
 }
 AR_PARAMS = {
+ "bet": ("الرهان", "قيمة الرهان (اقل حاجة 10)"), "side": ("الجهة", "صورة ولا كتابة"),
  "member": ("العضو", "العضو"), "reason": ("السبب", "السبب"), "channel": ("الروم", "الروم"), "role": ("الرتبة", "الرتبة"),
  "role1": ("الرتبة_1", "الرتبة الاولى"), "role2": ("الرتبة_2", "الرتبة الثانية"), "role3": ("الرتبة_3", "الرتبة الثالثة"),
  "role4": ("الرتبة_4", "الرتبة الرابعة"), "role5": ("الرتبة_5", "الرتبة الخامسة"),
@@ -2704,6 +2929,7 @@ AR_PARAMS = {
  "ask_rating": ("طلب_تقييم", "طلب تقييم بعد القفل"), "label": ("الاسم", "اسم النوع"), "id": ("الرقم", "الرقم"),
 }
 AR_CHOICES = {
+ "heads": "صورة", "tails": "كتابة",
  "on": "الحماية", "spam": "سبام", "dup": "تكرار", "invites": "دعوات", "links": "روابط", "caps": "كابيتال", "raid": "غارات",
  "delete": "حذف فقط", "warn": "تحذير", "mute": "كتم", "kick": "طرد", "ban": "حظر", "off": "ايقاف",
  "add": "اضافة", "remove": "حذف", "list": "عرض", "show": "اظهار", "set": "تعيين",

@@ -749,12 +749,22 @@ async def ticket_remove(i: discord.Interaction, member: discord.Member):
 
 
 # ================================================================ GIVEAWAYS & ROLES
+for _col in ("min_days INTEGER DEFAULT 0", "excl_role INTEGER", "bonus_role INTEGER", "bonus_x INTEGER DEFAULT 1", "won TEXT DEFAULT ''", "host INTEGER", "min_age INTEGER DEFAULT 0"):
+    try:
+        db.execute("ALTER TABLE giveaways ADD COLUMN " + _col)
+    except sqlite3.OperationalError:
+        pass
+db.commit()
+
+
 @tree.command(name="giveaway", description="Create a giveaway with optional entry requirements")
 @app_commands.describe(duration="e.g. 30m, 2h, 1d", winners="number of winners", required_role="must have this role", min_level="min level", min_messages="min messages sent (activity)")
 @app_commands.default_permissions(manage_guild=True)
 @app_commands.guild_only()
 async def giveaway(i: discord.Interaction, prize: str, duration: str, winners: app_commands.Range[int, 1, 20] = 1,
-                   required_role: discord.Role = None, min_level: int = 0, min_messages: int = 0, channel: discord.TextChannel = None):
+                   required_role: discord.Role = None, min_level: int = 0, min_messages: int = 0, channel: discord.TextChannel = None,
+                   blocked_role: discord.Role = None, min_server_days: int = 0, min_account_days: int = 0, bonus_role: discord.Role = None,
+                   bonus_entries: app_commands.Range[int, 2, 20] = 2):
     secs = parse_duration(duration)
     if not secs:
         return await i.response.send_message(tr(i.guild.id, "المدة غلط.", "Bad duration."), ephemeral=True)
@@ -767,11 +777,21 @@ async def giveaway(i: discord.Interaction, prize: str, duration: str, winners: a
         desc += "\n" + tr(i.guild.id, f"أقل مستوى: {min_level}", f"Min level: {min_level}")
     if min_messages:
         desc += "\n" + tr(i.guild.id, f"أقل رسايل: {min_messages}", f"Min messages: {min_messages}")
+    if blocked_role:
+        desc += "\n" + tr(i.guild.id, f"ممنوع على {blocked_role.mention}", f"Not for {blocked_role.mention}")
+    if min_server_days:
+        desc += "\n" + tr(i.guild.id, f"لازم يكون في السيرفر من {min_server_days} يوم", f"In server for {min_server_days}+ days")
+    if min_account_days:
+        desc += "\n" + tr(i.guild.id, f"عمر الحساب {min_account_days}+ يوم", f"Account age {min_account_days}+ days")
+    if bonus_role:
+        desc += "\n" + tr(i.guild.id, f"{bonus_role.mention} معاه x{bonus_entries} فرص", f"{bonus_role.mention} get x{bonus_entries} entries")
+    desc += f"\nHost: {i.user.mention}"
     v = discord.ui.View(timeout=None)
     v.add_item(discord.ui.Button(label=tr(i.guild.id, "دخول", "Enter"), emoji="🎉", style=discord.ButtonStyle.primary, custom_id="gw:enter"))
     m = await ch.send(embed=discord.Embed(title=f"🎉 {prize}", description=desc, color=GREEN), view=v)
-    db.execute("INSERT INTO giveaways(msg,guild,channel,prize,winners,end_ts,role,min_level,min_msgs) VALUES(?,?,?,?,?,?,?,?,?)",
-               (m.id, i.guild.id, ch.id, prize, winners, end, required_role.id if required_role else None, min_level, min_messages))
+    db.execute("INSERT INTO giveaways(msg,guild,channel,prize,winners,end_ts,role,min_level,min_msgs,excl_role,min_days,min_age,bonus_role,bonus_x,host) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+               (m.id, i.guild.id, ch.id, prize, winners, end, required_role.id if required_role else None, min_level, min_messages,
+                blocked_role.id if blocked_role else None, min_server_days, min_account_days, bonus_role.id if bonus_role else None, bonus_entries, i.user.id))
     db.commit()
     await i.response.send_message(f"✅ {m.jump_url}", ephemeral=True)
 
@@ -782,6 +802,12 @@ async def gw_enter(i: discord.Interaction):
         return await i.response.send_message(tr(i.guild.id, "الجيف أواي انتهى.", "This giveaway has ended."), ephemeral=True)
     if g["role"] and not any(r.id == g["role"] for r in i.user.roles):
         return await i.response.send_message(tr(i.guild.id, "مش معاك الرتبة المطلوبة.", "You don't have the required role."), ephemeral=True)
+    if g["excl_role"] and any(r.id == g["excl_role"] for r in i.user.roles):
+        return await i.response.send_message(tr(i.guild.id, "الجيف أواي ده مش متاح لرتبتك.", "Your role can't enter this giveaway."), ephemeral=True)
+    if g["min_days"] and (not i.user.joined_at or (discord.utils.utcnow() - i.user.joined_at).days < g["min_days"]):
+        return await i.response.send_message(tr(i.guild.id, f"لازم تكون في السيرفر من {g['min_days']} يوم على الأقل.", f"You must be in the server for {g['min_days']}+ days."), ephemeral=True)
+    if g["min_age"] and (discord.utils.utcnow() - i.user.created_at).days < g["min_age"]:
+        return await i.response.send_message(tr(i.guild.id, "حسابك جديد على الجيف أواي ده.", "Your account is too new."), ephemeral=True)
     p = prow(i.guild.id, i.user.id)
     if level_of(p["total"]) < g["min_level"] or p["msgs"] < g["min_msgs"]:
         return await i.response.send_message(tr(i.guild.id, "مش مستوفي الشروط (مستوى/نشاط).", "You don't meet the level/activity requirement."), ephemeral=True)
@@ -796,10 +822,19 @@ async def gw_enter(i: discord.Interaction):
 
 
 async def draw(guild, msg_id, n, exclude=()):
-    ids = [r["user"] for r in db.execute("SELECT user FROM entries WHERE msg=?", (msg_id,)).fetchall() if r["user"] not in exclude]
-    ids = [u for u in ids if guild.get_member(u)]
-    random.shuffle(ids)
-    return ids[:n]
+    g = db.execute("SELECT bonus_role,bonus_x FROM giveaways WHERE msg=?", (msg_id,)).fetchone()
+    pool = []
+    for r in db.execute("SELECT user FROM entries WHERE msg=?", (msg_id,)).fetchall():
+        m = guild.get_member(r["user"])
+        if not m or r["user"] in exclude:
+            continue
+        w = g["bonus_x"] if g and g["bonus_role"] and any(x.id == g["bonus_role"] for x in m.roles) else 1
+        pool.append((r["user"], w or 1))
+    win = []
+    while pool and len(win) < n:
+        pick = random.choices(range(len(pool)), weights=[w for _, w in pool])[0]
+        win.append(pool.pop(pick)[0])
+    return win
 
 
 async def end_giveaway(g):
@@ -811,6 +846,8 @@ async def end_giveaway(g):
         return
     win = await draw(guild, g["msg"], g["winners"])
     text = " ".join(f"<@{u}>" for u in win)
+    db.execute("UPDATE giveaways SET won=? WHERE msg=?", (",".join(map(str, win)), g["msg"]))
+    db.commit()
     try:
         m = await ch.fetch_message(g["msg"])
         await m.edit(embed=discord.Embed(title=f"🎉 {g['prize']}", description=tr(guild.id, f"انتهى\nالفائزين: {text or 'محدش'}", f"Ended\nWinners: {text or 'nobody'}"), color=GREEN), view=None)
@@ -832,10 +869,37 @@ async def giveaway_reroll(i: discord.Interaction, message_id: str, mode: app_com
     if not g or not g["ended"]:
         return await i.response.send_message(tr(i.guild.id, "مش لاقي جيف أواي منتهي بالـID ده.", "No ended giveaway with that ID."), ephemeral=True)
     n = 1 if (mode and mode.value == "one") else g["winners"]
-    win = await draw(i.guild, mid, n)
+    prev = [int(x) for x in (g["won"] or "").split(",") if x]
+    win = await draw(i.guild, mid, n, exclude=prev if (mode and mode.value == "one") else ())
     if not win:
         return await i.response.send_message(tr(i.guild.id, "مفيش مشتركين.", "No entrants."), ephemeral=True)
     await i.response.send_message(tr(i.guild.id, f"🎉 الفائز الجديد: {' '.join(f'<@{u}>' for u in win)} - **{g['prize']}**", f"🎉 New winner: {' '.join(f'<@{u}>' for u in win)} - **{g['prize']}**"))
+
+
+@tree.command(name="giveaway-end", description="End a running giveaway now and pick winners")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def giveaway_end(i: discord.Interaction, message_id: str):
+    try:
+        g = db.execute("SELECT * FROM giveaways WHERE msg=? AND guild=?", (int(message_id), i.guild.id)).fetchone()
+    except ValueError:
+        g = None
+    if not g or g["ended"]:
+        return await i.response.send_message(tr(i.guild.id, "مش لاقي جيف أواي شغال بالـID ده.", "No running giveaway with that ID."), ephemeral=True)
+    await i.response.send_message("✅", ephemeral=True)
+    await end_giveaway(g)
+
+
+@tree.command(name="giveaway-list", description="List running giveaways")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def giveaway_list(i: discord.Interaction):
+    rows = db.execute("SELECT * FROM giveaways WHERE guild=? AND ended=0 ORDER BY end_ts", (i.guild.id,)).fetchall()
+    out = []
+    for g in rows:
+        n = db.execute("SELECT COUNT(*) c FROM entries WHERE msg=?", (g["msg"],)).fetchone()["c"]
+        out.append(f"**{g['prize']}** | ID `{g['msg']}` | {n} مشترك | ينتهي <t:{g['end_ts']}:R>")
+    await i.response.send_message("\n".join(out) or tr(i.guild.id, "مفيش جيف أواي شغال.", "No running giveaways."), ephemeral=True)
 
 
 @tree.command(name="roles-setup", description="Create a self-assignable role panel (up to 5 roles)")

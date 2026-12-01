@@ -571,7 +571,7 @@ async def help_cmd(i: discord.Interaction):
     e.add_field(name="🎭 الرتب", value=cn("reactionrole add", "buttonrole panel", "buttonrole add", "roles-setup", "autorole"), inline=False)
     e.add_field(name="🎫 التذاكر", value=cn("ticket-setup", "ticket-config", "ticket-type add", "ticket-close", "ticket-reopen", "ticket-priority", "ticket-rename", "ticket-add", "ticket-remove", "ticket-list"), inline=False)
     e.add_field(name="📊 الإحصائيات والدعوات", value=cn("stats", "serverstats", "invites", "invited-by", "invite-top"), inline=False)
-    e.add_field(name="⚙️ الإعدادات", value=cn("setlog", "logs status", "logs toggle", "welcome", "leave", "autoresponder", "suggest", "suggest-setup", "language", "embed", "backup", "ai-channel"), inline=False)
+    e.add_field(name="⚙️ الإعدادات", value=cn("setlog", "logs status", "logs toggle", "welcome", "leave", "autoresponder", "suggest", "suggest-setup", "language", "embed", "backup", "ai-channel", "wake-words"), inline=False)
     e.add_field(name="💬 الذكاء الاصطناعي", value="اعمل منشن للبوت في أي روم واسأله أي حاجة.", inline=False)
     e.set_footer(text="الخصوصية: البوت بيخزن إعدادات السيرفر والنقاط والتحذيرات بس. اسئلة الذكاء الاصطناعي بتتبعت لمزود الخدمة عشان يرد ومبتتحفظش.")
     await i.response.send_message(embed=e, ephemeral=True)
@@ -2546,6 +2546,94 @@ async def ai_channel_cmd(i: discord.Interaction, channel: discord.TextChannel = 
     await i.response.send_message(f"✅ نبض هيرد على كل الرسايل في {channel.mention}.", ephemeral=True)
 
 
+# ---------------------------------------------------------------- wake words
+WAKE_DEFAULT = ["نبض", "النبض", "nabd", "n4bd", "يا ادارة", "نبض الادارة"]
+WAKE_VOC = {"يا", "ya", "yaa", "hey", "yo", "اي", "ي"}
+_TASHKEEL = re.compile("[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06ED\u0640]")
+
+
+def wnorm(t):
+    t = _TASHKEEL.sub("", str(t).lower())
+    t = re.sub("[أإآٱ]", "ا", t)
+    t = t.replace("ى", "ي").replace("ة", "ه").replace("ؤ", "و").replace("ئ", "ي").replace("ڤ", "ف")
+    return t
+
+
+def wtokens(t):
+    return re.findall(r"[0-9a-z\u0600-\u06FF]+", wnorm(t))
+
+
+def wake_words(gid):
+    if get(gid, "wake_off", False):
+        return []
+    return WAKE_DEFAULT + [w for w in (get(gid, "wake_words", []) or []) if isinstance(w, str)]
+
+
+def wake_hit(text, gid):
+    tk = wtokens(text)
+    if not tk or len(tk) > 60:
+        return False
+    for p in wake_words(gid):
+        pt = wtokens(p)
+        if not pt:
+            continue
+        L = len(pt)
+        for i in range(len(tk) - L + 1):
+            if tk[i:i + L] != pt:
+                continue
+            if pt[0] in WAKE_VOC or i == 0 or tk[i - 1] in WAKE_VOC or (i + L == len(tk) and len(tk) <= 6):
+                return True
+        if L == 1 and ("يا" + pt[0] in tk or "ya" + pt[0] in tk):
+            return True
+    return False
+
+
+wake_chan_cool = {}
+
+
+def wake_ok(m):
+    """wake-word trigger: per server words, not for slash/prefix messages, per-channel cooldown against spam"""
+    if not m.guild or not m.content or m.content.startswith(("/", "!")) or not wake_hit(m.content, m.guild.id):
+        return False
+    t = time.time()
+    if t - wake_chan_cool.get(m.channel.id, 0) < 4:
+        return False
+    wake_chan_cool[m.channel.id] = t
+    return True
+
+
+@tree.command(name="wake-words", description="Words that make the bot answer without a mention")
+@app_commands.choices(action=[app_commands.Choice(name=x, value=x) for x in ("add", "remove", "list", "reset", "off", "enable")])
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def wake_words_cmd(i: discord.Interaction, action: app_commands.Choice[str], word: str = None):
+    g = i.guild.id
+    cur = [w for w in (get(g, "wake_words", []) or [])]
+    a = action.value
+    if a == "list":
+        st = "متوقف ⛔" if get(g, "wake_off", False) else "شغال ✅"
+        return await i.response.send_message(f"الحالة: {st}\nالافتراضي: " + "، ".join(WAKE_DEFAULT) + "\nالمضاف: " + ("، ".join(cur) or "-"), ephemeral=True)
+    if a in ("off", "enable"):
+        put(g, "wake_off", a == "off")
+        return await i.response.send_message("⛔ اتقفل النداء بالاسم (لسه بيرد على المنشن)." if a == "off" else "✅ النداء بالاسم اشتغل.", ephemeral=True)
+    if a == "reset":
+        put(g, "wake_words", [])
+        return await i.response.send_message("✅ رجعت الكلمات للافتراضي.", ephemeral=True)
+    w = (word or "").strip()[:30]
+    if not wtokens(w):
+        return await i.response.send_message("❌ اكتب الكلمة.", ephemeral=True)
+    if a == "add":
+        if len(cur) >= 15:
+            return await i.response.send_message("❌ أقصى عدد 15 كلمة.", ephemeral=True)
+        if w not in cur:
+            cur.append(w)
+        put(g, "wake_words", cur)
+        return await i.response.send_message(f"✅ اضفت **{w}**.", ephemeral=True)
+    cur = [x for x in cur if wnorm(x) != wnorm(w)]
+    put(g, "wake_words", cur)
+    await i.response.send_message(f"✅ شيلت **{w}**.", ephemeral=True)
+
+
 ai_cool = {}
 ai_busy_note = {}
 ai_user_hour = {}
@@ -3130,7 +3218,7 @@ async def ai_followup_or_chat(m):
             return
     except Exception as e:
         print("ai followup error", repr(e)[:200])
-    if is_ai_channel(m) or (bot.user in m.mentions):
+    if is_ai_channel(m) or (bot.user in m.mentions) or wake_ok(m):
         await ai_reply(m)
 AI_ASK = {
     "ticket_config": ("any", ("role", "channel", "number", "hours"), "عايز تغير إيه في إعدادات التذاكر؟ (رتبة الدعم، روم السجل، أقصى تذاكر للعضو، ساعات عدم النشاط)"),
@@ -3371,7 +3459,7 @@ async def on_message(m: discord.Message):
         return
     if AI_KEY and m.content and isinstance(m.author, discord.Member) and (g, m.channel.id, m.author.id) in ai_pending:
         asyncio.create_task(ai_followup_or_chat(m))
-    elif AI_KEY and m.content and not m.content.startswith(("/", "!")) and (is_ai_channel(m) or (bot.user in m.mentions)):
+    elif AI_KEY and m.content and not m.content.startswith(("/", "!")) and (is_ai_channel(m) or (bot.user in m.mentions) or wake_ok(m)):
         asyncio.create_task(ai_reply(m))
     row = db.execute("SELECT resp FROM autoresp WHERE guild=? AND trig=?", (g, m.content.lower().strip())).fetchone()
     if row:
@@ -3732,6 +3820,7 @@ AR_CMDS = {
  "automod whitelist": ("استثناء", "استثناء رتبة او روم من الحماية"),
  "automod raid-off": ("ايقاف_الغارة", "ايقاف وضع الحماية من الغارات الان"),
  "automod raid-on": ("تشغيل_الغارة", "تشغيل وضع الحماية من الغارات يدويا"),
+ "wake-words": ("كلمات_النداء", "كلمات تخلي نبض يرد من غير منشن"),
  "autoresponder": ("رد_تلقائي", "اضافة رد تلقائي على كلمة"),
  "autorole": ("رتبة_تلقائية", "رتبة تتعطى تلقائيا للاعضاء الجدد"),
  "backup": ("نسخة_احتياطية", "نسخة احتياطية من الرتب والرومات"),
@@ -3825,6 +3914,7 @@ AR_PARAMS = {
  "max_mentions": ("اقصى_منشنات", "اقصى عدد منشنات (0 يقفلها)"), "raid_joins": ("دخول_الغارة", "عدد الداخلين لاعتبارها غارة"),
  "raid_seconds": ("ثواني_الغارة", "خلال كام ثانية"), "raid_minutes": ("دقائق_الحماية", "مدة وضع الحماية بالدقائق"),
  "min_account_age_days": ("اقل_عمر_حساب", "اقل عمر حساب بالايام (0 يقفلها)"),
+ "word": ("كلمة", "كلمة النداء"),
  "trigger": ("الكلمة", "الكلمة اللي بيرد عليها"), "response": ("الرد", "الرد"), "image": ("الصورة", "رابط الصورة"),
  "thumbnail": ("الصورة_المصغرة", "رابط الصورة المصغرة"), "footer": ("التذييل", "نص التذييل"), "prize": ("الجائزة", "الجائزة"),
  "winners": ("عدد_الفائزين", "عدد الفائزين"), "required_role": ("الرتبة_المطلوبة", "لازم يكون معاه الرتبة دي"),
@@ -3845,7 +3935,7 @@ AR_CHOICES = {
  "heads": "صورة", "tails": "كتابة",
  "on": "الحماية", "spam": "سبام", "dup": "تكرار", "invites": "دعوات", "links": "روابط", "caps": "كابيتال", "raid": "غارات",
  "delete": "حذف فقط", "warn": "تحذير", "mute": "كتم", "kick": "طرد", "ban": "حظر", "off": "ايقاف",
- "add": "اضافة", "remove": "حذف", "list": "عرض", "show": "اظهار", "set": "تعيين",
+ "reset": "رجوع للافتراضي", "enable": "تشغيل", "add": "اضافة", "remove": "حذف", "list": "عرض", "show": "اظهار", "set": "تعيين",
  "grey": "رمادي", "blue": "ازرق", "green": "اخضر", "red": "احمر",
  "all": "اعادة سحب الكل", "one": "استبدال فائز",
  "messages": "رسائل", "members": "اعضاء", "roles": "رتب", "channels": "رومات", "voice": "صوت", "bans": "حظر",

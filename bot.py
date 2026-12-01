@@ -97,12 +97,12 @@ class Bot(discord.Client):
         self.cool = {}
 
     async def setup_hook(self):
+        await self.tree.sync()  # global commands: work in every server that adds the bot
         if GUILD_ID:
+            # remove old guild-only copies so commands are not shown twice in the home server
             g = discord.Object(int(GUILD_ID))
-            self.tree.copy_global_to(guild=g)
+            self.tree.clear_commands(guild=g)
             await self.tree.sync(guild=g)
-        else:
-            await self.tree.sync()
         background.start()
         port = os.environ.get("PORT")
         if port:  # lets free web hosts see a healthy service

@@ -228,7 +228,7 @@ def can_act_m(g, mod, target):
     if isinstance(target, discord.Member):
         if target.id == g.owner_id or target.id == mod.id:
             return "مينفعش على الشخص ده."
-        if mod.id != g.owner_id and mod.id != _owner_id and target.top_role >= mod.top_role:
+        if mod.id != g.owner_id and target.top_role >= mod.top_role:
             return "رتبته أعلى منك أو زيك."
         if target.top_role >= g.me.top_role:
             return "رتبته أعلى من رتبة البوت."
@@ -2639,7 +2639,7 @@ def ai_is_admin(member, app_owner_id):
     if not isinstance(member, discord.Member):
         return False
     g = member.guild
-    return member.id == app_owner_id or member.id == g.owner_id or bool(member.guild_permissions.administrator)
+    return member.id == g.owner_id or bool(member.guild_permissions.administrator)
 
 
 async def ai_intent(m, text):

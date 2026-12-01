@@ -335,7 +335,7 @@ async def help_cmd(i: discord.Interaction):
         "**Moderation. Levels. AI chat.**\n\n"
         "🛡️ `/ban` `/unban` `/kick` `/mute` `/unmute` `/warn` `/warnings` `/jail` `/unjail` `/clear` `/lock` `/unlock`\n"
         "🏆 `/rank` `/top` `/points` `/shop` `/buy` `/giveaway`\n"
-        "⚙️ `/setlog` `/welcome` `/leave` `/autorole` `/autoresponder` `/language` `/suggest-setup` `/automod`  `/ticket-setup` `/ticket-config` `/ticket-add` `/ticket-remove`\n"
+        "⚙️ `/setlog` `/welcome` `/leave` `/autorole` `/autoresponder` `/language` `/suggest-setup` `/automod`  `/ticket-setup` `/ticket-config` `/ticket-type` `/ticket-add` `/ticket-remove` `/ticket-close` `/ticket-reopen` `/ticket-rename` `/ticket-priority` `/ticket-list`\n"
         "💬 AI: mention the bot in any channel and ask anything.\n\n"
         "Privacy: the bot stores only server settings, points and warnings. AI questions are sent to an AI provider to get a reply and are not saved by the bot."))
     await i.response.send_message(embed=e, ephemeral=True)
@@ -580,13 +580,26 @@ async def buy(i: discord.Interaction, name: str):
 
 
 # ================================================================ TICKETS
+import html as _html
 db.execute("CREATE TABLE IF NOT EXISTS tickets(channel INTEGER PRIMARY KEY, guild INTEGER, user INTEGER, num INTEGER, claimed INTEGER DEFAULT 0, ts INTEGER)")
+for _col in ("type INTEGER DEFAULT 0", "subject TEXT DEFAULT ''", "priority INTEGER DEFAULT 1", "status TEXT DEFAULT 'open'", "last_ts INTEGER DEFAULT 0", "closed_ts INTEGER DEFAULT 0"):
+    try:
+        db.execute("ALTER TABLE tickets ADD COLUMN " + _col)
+    except sqlite3.OperationalError:
+        pass
+db.execute("CREATE TABLE IF NOT EXISTS ticket_types(id INTEGER PRIMARY KEY AUTOINCREMENT, guild INTEGER, label TEXT, emoji TEXT, descr TEXT, role INTEGER, category INTEGER)")
+db.execute("CREATE TABLE IF NOT EXISTS ticket_ratings(guild INTEGER, num INTEGER, user INTEGER, stars INTEGER, ts INTEGER, PRIMARY KEY(guild,num))")
 db.commit()
+PRIO = {0: ("🟢", "منخفضة"), 1: ("", "عادية"), 2: ("🟠", "عالية"), 3: ("🔴", "عاجلة")}
 
 
-def t_is_staff(g, member):
-    role = g.get_role(get(g.id, "t_role") or 0)
-    return member.guild_permissions.manage_channels or bool(role and role in member.roles)
+def t_is_staff(g, member, row=None):
+    ids = {get(g.id, "t_role") or 0}
+    if row and row["type"]:
+        tt = db.execute("SELECT role FROM ticket_types WHERE id=?", (row["type"],)).fetchone()
+        if tt and tt["role"]:
+            ids.add(tt["role"])
+    return bool(member.guild_permissions.manage_channels or any(r.id in ids for r in member.roles))
 
 
 def t_row(ch):
@@ -597,11 +610,21 @@ def t_embed(title, desc):
     return discord.Embed(title=title, description=desc, color=PURPLE)
 
 
-@tree.command(name="ticket-config", description="Configure tickets: category, support role, log channel, max open per user")
+def t_touch(channel_id):
+    db.execute("UPDATE tickets SET last_ts=? WHERE channel=? AND status='open'", (now(), channel_id))
+    db.commit()
+
+
+def t_chname(num, prio):
+    return f"{PRIO[prio][0]}ticket-{num:04d}"
+
+
+@tree.command(name="ticket-config", description="Configure tickets: category, support role, log channel, limits, inactivity")
 @app_commands.default_permissions(manage_guild=True)
 @app_commands.guild_only()
 async def ticket_config(i: discord.Interaction, category: discord.CategoryChannel = None, support_role: discord.Role = None,
-                        log_channel: discord.TextChannel = None, max_open: app_commands.Range[int, 1, 5] = None):
+                        log_channel: discord.TextChannel = None, max_open: app_commands.Range[int, 1, 5] = None,
+                        idle_hours: app_commands.Range[int, 0, 720] = None, ask_rating: bool = None):
     g = i.guild
     if category:
         put(g.id, "t_cat", category.id)
@@ -611,21 +634,60 @@ async def ticket_config(i: discord.Interaction, category: discord.CategoryChanne
         put(g.id, "t_log", log_channel.id)
     if max_open:
         put(g.id, "t_max", max_open)
-    cat, role, lg = g.get_channel(get(g.id, "t_cat") or 0), g.get_role(get(g.id, "t_role") or 0), g.get_channel(get(g.id, "t_log") or 0)
+    if idle_hours is not None:
+        put(g.id, "t_idle", idle_hours)
+    if ask_rating is not None:
+        put(g.id, "t_rate", ask_rating)
+    cat, role, lc = g.get_channel(get(g.id, "t_cat") or 0), g.get_role(get(g.id, "t_role") or 0), g.get_channel(get(g.id, "t_log") or 0)
+    idle = get(g.id, "t_idle", 0) or 0
     await i.response.send_message(embed=t_embed("⚙️ إعدادات التذاكر", (
         f"**الكاتيجوري:** {cat.mention if cat else 'مش محددة'}\n**رتبة الدعم:** {role.mention if role else 'مش محددة'}\n"
-        f"**قناة اللوج:** {lg.mention if lg else 'مش محددة'}\n**أقصى تذاكر مفتوحة للعضو:** {get(g.id, 't_max', 1)}")), ephemeral=True)
+        f"**قناة اللوج:** {lc.mention if lc else 'مش محددة'}\n**أقصى تذاكر مفتوحة للعضو:** {get(g.id, 't_max', 1)}\n"
+        f"**قفل تلقائي بعد عدم نشاط:** {str(idle) + ' ساعة' if idle else 'مقفول'}\n**تقييم بعد القفل:** {'✅' if get(g.id, 't_rate', True) else '❌'}")), ephemeral=True)
 
 
-@tree.command(name="ticket-setup", description="Deploy the ticket panel (Open Ticket button)")
+tkt = app_commands.Group(name="ticket-type", description="Ticket categories", default_permissions=discord.Permissions(manage_guild=True), guild_only=True)
+tree.add_command(tkt)
+
+
+@tkt.command(name="add", description="Add a ticket category (shown in the panel dropdown)")
+async def tt_add(i: discord.Interaction, label: app_commands.Range[str, 1, 40], emoji: str = None, description: app_commands.Range[str, 1, 90] = None,
+                 support_role: discord.Role = None, category: discord.CategoryChannel = None):
+    if db.execute("SELECT COUNT(*) c FROM ticket_types WHERE guild=?", (i.guild.id,)).fetchone()["c"] >= 25:
+        return await i.response.send_message("أقصى حد 25 نوع.", ephemeral=True)
+    db.execute("INSERT INTO ticket_types(guild,label,emoji,descr,role,category) VALUES(?,?,?,?,?,?)",
+               (i.guild.id, label, emoji, description, support_role.id if support_role else None, category.id if category else None))
+    db.commit()
+    await i.response.send_message("✅ اتضاف. نزّل اللوحة من جديد بـ /ticket-setup.", ephemeral=True)
+
+
+@tkt.command(name="remove", description="Remove a ticket category by its number from /ticket-type list")
+async def tt_rem(i: discord.Interaction, id: int):
+    db.execute("DELETE FROM ticket_types WHERE id=? AND guild=?", (id, i.guild.id))
+    db.commit()
+    await i.response.send_message("✅", ephemeral=True)
+
+
+@tkt.command(name="list", description="List ticket categories")
+async def tt_list(i: discord.Interaction):
+    rows = db.execute("SELECT * FROM ticket_types WHERE guild=?", (i.guild.id,)).fetchall()
+    await i.response.send_message("\n".join(f"`{r['id']}` {r['emoji'] or ''} **{r['label']}** {('- <@&%d>' % r['role']) if r['role'] else ''}" for r in rows) or "مفيش أنواع. التذاكر هتشتغل بنوع واحد عام.", ephemeral=True)
+
+
+@tree.command(name="ticket-setup", description="Deploy the ticket panel (button, or dropdown if you added categories)")
 @app_commands.default_permissions(manage_guild=True)
 @app_commands.guild_only()
 async def ticket_setup(i: discord.Interaction, channel: discord.TextChannel = None, title: str = None, text: str = None):
     ch = channel or i.channel
-    em = t_embed(title or "🎫 الدعم الفني", (text or "محتاج مساعدة أو عندك استفسار؟\nاضغط الزرار تحت وهيتفتحلك روم خاص مع فريق الدعم.").replace("\\n", "\n"))
+    em = t_embed(title or "🎫 الدعم الفني", (text or "محتاج مساعدة أو عندك استفسار؟\nافتح تذكرة وهيتفتحلك روم خاص مع فريق الدعم.").replace("\\n", "\n"))
     em.set_footer(text="N4BD | نبض")
     v = discord.ui.View(timeout=None)
-    v.add_item(discord.ui.Button(label="فتح تذكرة", emoji="🎫", style=discord.ButtonStyle.primary, custom_id="ticket:open"))
+    types = db.execute("SELECT * FROM ticket_types WHERE guild=?", (i.guild.id,)).fetchall()
+    if len(types) >= 2:
+        opts = [discord.SelectOption(label=t["label"][:100], value=str(t["id"]), description=t["descr"], emoji=(t["emoji"] or None)) for t in types]
+        v.add_item(discord.ui.Select(placeholder="اختار نوع التذكرة", options=opts, custom_id="ticket:type"))
+    else:
+        v.add_item(discord.ui.Button(label="فتح تذكرة", emoji="🎫", style=discord.ButtonStyle.primary, custom_id="ticket:open"))
     try:
         await ch.send(embed=em, view=v)
     except discord.Forbidden:
@@ -633,14 +695,38 @@ async def ticket_setup(i: discord.Interaction, channel: discord.TextChannel = No
     await i.response.send_message("✅ اتنزلت لوحة التذاكر.", ephemeral=True)
 
 
-async def open_ticket(i: discord.Interaction):
+class TicketModal(discord.ui.Modal):
+    def __init__(self, type_id=0):
+        super().__init__(title="تذكرة جديدة")
+        self.type_id = type_id
+        self.subject = discord.ui.TextInput(label="موضوع التذكرة", style=discord.TextStyle.paragraph, required=False, max_length=400,
+                                            placeholder="اكتب مشكلتك باختصار")
+        self.add_item(self.subject)
+
+    async def on_submit(self, i: discord.Interaction):
+        await open_ticket(i, self.type_id, str(self.subject.value or ""))
+
+
+class CloseModal(discord.ui.Modal):
+    def __init__(self):
+        super().__init__(title="قفل التذكرة")
+        self.reason = discord.ui.TextInput(label="سبب القفل", required=False, max_length=200)
+        self.add_item(self.reason)
+
+    async def on_submit(self, i: discord.Interaction):
+        await do_close(i, str(self.reason.value or ""))
+
+
+async def open_ticket(i: discord.Interaction, type_id=0, subject=""):
     g = i.guild
-    mine = [r for r in db.execute("SELECT * FROM tickets WHERE guild=? AND user=?", (g.id, i.user.id)).fetchall() if g.get_channel(r["channel"])]
+    mine = [r for r in db.execute("SELECT * FROM tickets WHERE guild=? AND user=? AND status='open'", (g.id, i.user.id)).fetchall() if g.get_channel(r["channel"])]
     limit = get(g.id, "t_max", 1)
     if len(mine) >= limit:
         return await i.response.send_message(f"عندك {len(mine)} تذكرة مفتوحة: {g.get_channel(mine[0]['channel']).mention}", ephemeral=True)
+    tt = db.execute("SELECT * FROM ticket_types WHERE id=? AND guild=?", (type_id, g.id)).fetchone() if type_id else None
     role = g.get_role(get(g.id, "t_role") or 0)
-    cat = g.get_channel(get(g.id, "t_cat") or 0)
+    trole = g.get_role(tt["role"]) if tt and tt["role"] else None
+    cat = g.get_channel((tt["category"] if tt and tt["category"] else get(g.id, "t_cat")) or 0)
     if not isinstance(cat, discord.CategoryChannel):
         cat = None
     await i.response.defer(ephemeral=True)
@@ -649,21 +735,25 @@ async def open_ticket(i: discord.Interaction):
     ow = {g.default_role: discord.PermissionOverwrite(view_channel=False),
           i.user: discord.PermissionOverwrite(view_channel=True, send_messages=True, attach_files=True, read_message_history=True),
           g.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True, manage_permissions=True, embed_links=True)}
-    if role:
-        ow[role] = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True, attach_files=True)
+    for rr_ in (role, trole):
+        if rr_:
+            ow[rr_] = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True, attach_files=True)
     try:
-        ch = await g.create_text_channel(f"ticket-{num:04d}", category=cat, overwrites=ow, topic=f"ticket:{i.user.id}")
+        ch = await g.create_text_channel(t_chname(num, 1), category=cat, overwrites=ow, topic=f"ticket:{i.user.id}")
     except discord.HTTPException:
         return await i.followup.send("❌ مقدرتش أفتح التذكرة. تأكد إن البوت عنده صلاحية Manage Channels.", ephemeral=True)
-    db.execute("INSERT OR REPLACE INTO tickets(channel, guild, user, num, claimed, ts) VALUES (?,?,?,?,0,?)", (ch.id, g.id, i.user.id, num, now()))
+    db.execute("INSERT OR REPLACE INTO tickets(channel, guild, user, num, claimed, ts, type, subject, priority, status, last_ts) VALUES (?,?,?,?,0,?,?,?,1,'open',?)",
+               (ch.id, g.id, i.user.id, num, now(), tt["id"] if tt else 0, subject[:400], now()))
     db.commit()
     v = discord.ui.View(timeout=None)
     v.add_item(discord.ui.Button(label="استلام", emoji="🙋", style=discord.ButtonStyle.success, custom_id="ticket:claim"))
     v.add_item(discord.ui.Button(label="إغلاق", emoji="🔒", style=discord.ButtonStyle.danger, custom_id="ticket:close"))
-    em = t_embed(f"🎫 تذكرة #{num:04d}", f"أهلا {i.user.mention}! اكتب مشكلتك بالتفصيل وفريق الدعم هيرد عليك قريب.\n\n"
-                 "• 🙋 **استلام**: للستاف عشان يستلم التذكرة\n• 🔒 **إغلاق**: يقفل التذكرة ويحفظ نسخة من المحادثة")
+    kind = f"\n**النوع:** {(tt['emoji'] or '') + ' ' + tt['label']}" if tt else ""
+    em = t_embed(f"🎫 تذكرة #{num:04d}", f"أهلا {i.user.mention}! فريق الدعم هيرد عليك قريب.{kind}\n**الموضوع:** {subject or '-'}\n\n"
+                 "• 🙋 **استلام**: للستاف\n• 🔒 **إغلاق**: يقفل التذكرة ويحفظ نسخة من المحادثة")
     em.set_footer(text="N4BD | نبض")
-    await ch.send(content=i.user.mention + (f" {role.mention}" if role else ""), embed=em, view=v,
+    pings = " ".join(x.mention for x in {role, trole} if x)
+    await ch.send(content=i.user.mention + (f" {pings}" if pings else ""), embed=em, view=v,
                   allowed_mentions=discord.AllowedMentions(users=True, roles=True))
     await i.followup.send(f"✅ اتفتحت تذكرتك: {ch.mention}", ephemeral=True)
 
@@ -673,7 +763,7 @@ async def claim_ticket(i: discord.Interaction):
     r = t_row(ch)
     if not r:
         return await i.response.send_message("دي مش تذكرة.", ephemeral=True)
-    if not t_is_staff(g, i.user):
+    if not t_is_staff(g, i.user, r):
         return await i.response.send_message("للستاف بس.", ephemeral=True)
     if r["claimed"]:
         return await i.response.send_message(f"التذكرة مستلمها <@{r['claimed']}> بالفعل.", ephemeral=True)
@@ -683,60 +773,249 @@ async def claim_ticket(i: discord.Interaction):
 
 
 async def close_ticket(i: discord.Interaction):
-    g, ch = i.guild, i.channel
-    r = t_row(ch)
+    r = t_row(i.channel)
     if not r:
         return await i.response.send_message("دي مش تذكرة.", ephemeral=True)
-    if not (i.user.id == r["user"] or t_is_staff(g, i.user)):
+    if r["status"] != "open":
+        return await i.response.send_message("التذكرة مقفولة بالفعل.", ephemeral=True)
+    if not (i.user.id == r["user"] or t_is_staff(i.guild, i.user, r)):
         return await i.response.send_message("مش مسموحلك.", ephemeral=True)
-    v = discord.ui.View(timeout=None)
-    v.add_item(discord.ui.Button(label="تأكيد الإغلاق", emoji="✅", style=discord.ButtonStyle.danger, custom_id="ticket:confirm"))
-    v.add_item(discord.ui.Button(label="إلغاء", style=discord.ButtonStyle.secondary, custom_id="ticket:cancel"))
-    await i.response.send_message(embed=t_embed("🔒 إغلاق التذكرة", "متأكد إنك عايز تقفل التذكرة؟ هتتحفظ نسخة من المحادثة."), view=v)
+    await i.response.send_modal(CloseModal())
 
 
-async def confirm_close(i: discord.Interaction):
-    g, ch = i.guild, i.channel
+async def confirm_close(i: discord.Interaction):  # old confirm buttons from earlier panels
+    await do_close(i, "")
+
+
+def build_html(g, r, closer, reason, msgs):
+    rows = []
+    for m in msgs:
+        att = "".join(f'<div class="att"><a href="{_html.escape(a.url)}">{_html.escape(a.filename)}</a></div>' for a in m.attachments)
+        rows.append(f'<div class="m"><span class="a">{_html.escape(str(m.author))}</span> <span class="t">{m.created_at:%Y-%m-%d %H:%M}</span><div>{_html.escape(m.content or "").replace(chr(10), "<br>")}</div>{att}</div>')
+    head = (f"Ticket #{r['num']:04d} | opener: {r['user']} | claimed by: {r['claimed'] or '-'} | closed by: {closer} | reason: {reason or '-'}")
+    return ('<!doctype html><html><head><meta charset="utf-8"><title>Ticket %04d</title><style>body{background:#16111f;color:#e8e3f3;font-family:sans-serif;max-width:800px;margin:20px auto;padding:0 12px}'
+            'h2{color:#b57bff}.m{padding:8px 10px;margin:6px 0;background:#241c36;border-radius:8px}.a{color:#b57bff;font-weight:bold}.t{color:#8c84a3;font-size:12px}.att{font-size:13px}a{color:#8fb4ff}</style></head>'
+            '<body dir="auto"><h2>N4BD | %s</h2><p>%s</p>%s</body></html>') % (r["num"], _html.escape(g.name), _html.escape(head), "".join(rows))
+
+
+async def do_close(i, reason="", auto=False):
+    ch = i.channel if i else None
+    g = i.guild
     r = t_row(ch)
-    if not r:
-        return await i.response.send_message("دي مش تذكرة.", ephemeral=True)
-    if not (i.user.id == r["user"] or t_is_staff(g, i.user)):
+    if not r or r["status"] != "open":
+        if i and not i.response.is_done():
+            await i.response.send_message("مفيش تذكرة مفتوحة هنا.", ephemeral=True)
+        return
+    if not auto and not (i.user.id == r["user"] or t_is_staff(g, i.user, r)):
         return await i.response.send_message("مش مسموحلك.", ephemeral=True)
-    await i.response.send_message("🔒 بيتم الإغلاق وحفظ النسخة...")
-    lines = [f"{m.created_at:%Y-%m-%d %H:%M} {m.author}: {m.content}" + ("".join(f" [{a.filename}: {a.url}]" for a in m.attachments))
-             async for m in ch.history(limit=1000, oldest_first=True) if m.content or m.attachments]
-    head = f"Ticket #{r['num']:04d} | opener: {r['user']} | claimed by: {r['claimed'] or '-'} | closed by: {i.user} ({i.user.id})\n" + "-" * 40 + "\n"
-    data = (head + "\n".join(lines)).encode("utf-8")
-    fname = f"ticket-{r['num']:04d}.txt"
-    lc = g.get_channel(get(g.id, "t_log") or 0)
-    em = t_embed(f"🎫 تذكرة #{r['num']:04d} اتقفلت", f"فاتحها: <@{r['user']}>\nمستلمها: {('<@%d>' % r['claimed']) if r['claimed'] else 'محدش'}\nقفلها: {i.user.mention}")
-    if lc:
-        try:
-            await lc.send(embed=em, file=discord.File(io.BytesIO(data), filename=fname))
-        except discord.HTTPException as e:
-            print("ticket log error", e)
-    opener = g.get_member(r["user"]) or bot.get_user(r["user"])
+    closer = i.user if not auto else None
+    await i.response.send_message("🔒 بيتم القفل وحفظ النسخة...")
+    msgs = [m async for m in ch.history(limit=1000, oldest_first=True) if m.content or m.attachments]
+    closer_s = f"{closer} ({closer.id})" if closer else "auto (inactivity)"
+    data = build_html(g, r, closer_s, reason, msgs).encode("utf-8")
+    fname = f"ticket-{r['num']:04d}.html"
+    db.execute("UPDATE tickets SET status='closed', closed_ts=? WHERE channel=?", (now(), ch.id))
+    db.commit()
+    await _finish_close(g, ch, r, closer, closer_s, reason, data, fname)
+
+
+async def _finish_close(g, ch, r, closer, closer_s, reason, data, fname):
+    opener = g.get_member(r["user"])
     if opener:
         try:
-            await opener.send(embed=t_embed(f"🎫 نسخة من تذكرتك #{r['num']:04d}", f"في سيرفر **{g.name}**"), file=discord.File(io.BytesIO(data), filename=fname))
+            await ch.set_permissions(opener, view_channel=True, send_messages=False, read_message_history=True)
+        except discord.HTTPException:
+            pass
+    lc = g.get_channel(get(g.id, "t_log") or 0)
+    em = t_embed(f"🎫 تذكرة #{r['num']:04d} اتقفلت", f"فاتحها: <@{r['user']}>\nمستلمها: {('<@%d>' % r['claimed']) if r['claimed'] else 'محدش'}\n"
+                 f"قفلها: {closer.mention if closer else 'تلقائي (عدم نشاط)'}\nالسبب: {reason or '-'}\nالموضوع: {r['subject'] or '-'}")
+    if lc:
+        try:
+            await lc.send(embed=em, file=discord.File(io.BytesIO(data), filename=fname), allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException as e:
+            print("ticket log error", e)
+    user = opener or bot.get_user(r["user"])
+    if user:
+        try:
+            v = None
+            if get(g.id, "t_rate", True):
+                v = discord.ui.View(timeout=None)
+                for n_ in range(1, 6):
+                    v.add_item(discord.ui.Button(label="⭐" * n_, style=discord.ButtonStyle.secondary, custom_id=f"tkrate:{g.id}:{r['num']}:{n_}"))
+            await user.send(embed=t_embed(f"🎫 نسخة من تذكرتك #{r['num']:04d}", f"في سيرفر **{g.name}**\nالسبب: {reason or '-'}" + ("\n\nقيّم الدعم من تحت:" if v else "")),
+                            file=discord.File(io.BytesIO(data), filename=fname), view=v)
         except (discord.HTTPException, discord.Forbidden):
             pass
-    db.execute("DELETE FROM tickets WHERE channel=?", (ch.id,))
-    db.commit()
-    await asyncio.sleep(4)
+    v2 = discord.ui.View(timeout=None)
+    v2.add_item(discord.ui.Button(label="إعادة فتح", emoji="🔓", style=discord.ButtonStyle.success, custom_id="ticket:reopen"))
+    v2.add_item(discord.ui.Button(label="حذف", emoji="🗑️", style=discord.ButtonStyle.danger, custom_id="ticket:delete"))
     try:
-        await ch.delete(reason=f"ticket closed by {i.user}")
+        await ch.send(embed=t_embed("🔒 التذكرة اتقفلت", "تقدر تعيد فتحها أو تمسحها. بتتمسح لوحدها بعد 24 ساعة."), view=v2)
     except discord.HTTPException:
         pass
+
+
+async def reopen_ticket(i: discord.Interaction):
+    r = t_row(i.channel)
+    if not r or r["status"] == "open":
+        return await i.response.send_message("التذكرة مفتوحة أو مش تذكرة.", ephemeral=True)
+    if not (i.user.id == r["user"] or t_is_staff(i.guild, i.user, r)):
+        return await i.response.send_message("مش مسموحلك.", ephemeral=True)
+    opener = i.guild.get_member(r["user"])
+    if opener:
+        await i.channel.set_permissions(opener, view_channel=True, send_messages=True, attach_files=True, read_message_history=True)
+    db.execute("UPDATE tickets SET status='open', last_ts=? WHERE channel=?", (now(), i.channel.id))
+    db.commit()
+    await i.response.send_message(embed=t_embed("🔓 اتفتحت تاني", f"{i.user.mention} أعاد فتح التذكرة."))
+
+
+async def delete_ticket(i: discord.Interaction):
+    r = t_row(i.channel)
+    if not r:
+        return await i.response.send_message("دي مش تذكرة.", ephemeral=True)
+    if not t_is_staff(i.guild, i.user, r):
+        return await i.response.send_message("للستاف بس.", ephemeral=True)
+    await i.response.send_message("🗑️ هتتمسح بعد 5 ثواني...")
+    db.execute("DELETE FROM tickets WHERE channel=?", (i.channel.id,))
+    db.commit()
+    await asyncio.sleep(5)
+    try:
+        await i.channel.delete(reason=f"ticket deleted by {i.user}")
+    except discord.HTTPException:
+        pass
+
+
+async def rate_ticket(i: discord.Interaction, cid):
+    try:
+        _, gid, num, stars = cid.split(":")
+        gid, num, stars = int(gid), int(num), int(stars)
+    except ValueError:
+        return
+    if db.execute("SELECT 1 FROM ticket_ratings WHERE guild=? AND num=?", (gid, num)).fetchone():
+        return await i.response.send_message("اتقيّمت قبل كده. شكرا!", ephemeral=True)
+    db.execute("INSERT OR REPLACE INTO ticket_ratings VALUES(?,?,?,?,?)", (gid, num, i.user.id, stars, now()))
+    db.commit()
+    await i.response.edit_message(view=None)
+    await i.followup.send(f"شكرا على تقييمك: {'⭐' * stars}")
+    g = bot.get_guild(gid)
+    lc = g.get_channel(get(gid, "t_log") or 0) if g else None
+    if lc:
+        try:
+            await lc.send(embed=t_embed("⭐ تقييم تذكرة", f"تذكرة #{num:04d} من <@{i.user.id}>: {'⭐' * stars} ({stars}/5)"), allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException:
+            pass
+
+
+async def t_select(i: discord.Interaction):
+    vals = (i.data or {}).get("values") or []
+    await i.response.send_modal(TicketModal(int(vals[0]) if vals and vals[0].isdigit() else 0))
+
+
+_t_idle_last = [0]
+
+
+async def t_idle_check():
+    if time.time() - _t_idle_last[0] < 300:
+        return
+    _t_idle_last[0] = time.time()
+    t = now()
+    for r in db.execute("SELECT * FROM tickets WHERE status='closed' AND closed_ts>0 AND closed_ts<?", (t - 86400,)).fetchall():
+        g = bot.get_guild(r["guild"])
+        ch = g.get_channel(r["channel"]) if g else None
+        db.execute("DELETE FROM tickets WHERE channel=?", (r["channel"],))
+        db.commit()
+        if ch:
+            try:
+                await ch.delete(reason="closed ticket expired")
+            except discord.HTTPException:
+                pass
+    for r in db.execute("SELECT * FROM tickets WHERE status='open' AND last_ts>0").fetchall():
+        idle = get(r["guild"], "t_idle", 0) or 0
+        if not idle or t - r["last_ts"] < idle * 3600:
+            continue
+        g = bot.get_guild(r["guild"])
+        ch = g.get_channel(r["channel"]) if g else None
+        if not ch:
+            db.execute("DELETE FROM tickets WHERE channel=?", (r["channel"],))
+            db.commit()
+            continue
+        try:
+            msgs = [m async for m in ch.history(limit=1000, oldest_first=True) if m.content or m.attachments]
+            data = build_html(g, r, "auto (inactivity)", "inactivity", msgs).encode("utf-8")
+            db.execute("UPDATE tickets SET status='closed', closed_ts=? WHERE channel=?", (t, ch.id))
+            db.commit()
+            await _finish_close(g, ch, r, None, "auto", "قفل تلقائي: مفيش نشاط", data, f"ticket-{r['num']:04d}.html")
+        except Exception as e:
+            print("idle close error", e)
+
+
+def _in_ticket(i):
+    r = t_row(i.channel)
+    return r
+
+
+@tree.command(name="ticket-close", description="Close this ticket with a reason")
+@app_commands.guild_only()
+async def ticket_close_cmd(i: discord.Interaction, reason: str = ""):
+    await do_close(i, reason)
+
+
+@tree.command(name="ticket-reopen", description="Reopen this closed ticket")
+@app_commands.guild_only()
+async def ticket_reopen_cmd(i: discord.Interaction):
+    await reopen_ticket(i)
+
+
+@tree.command(name="ticket-rename", description="Rename this ticket channel")
+@app_commands.default_permissions(manage_channels=True)
+@app_commands.guild_only()
+async def ticket_rename(i: discord.Interaction, name: app_commands.Range[str, 1, 60]):
+    r = t_row(i.channel)
+    if not r:
+        return await i.response.send_message("الأمر ده جوه تذكرة بس.", ephemeral=True)
+    if not t_is_staff(i.guild, i.user, r):
+        return await i.response.send_message("للستاف بس.", ephemeral=True)
+    await i.response.defer(ephemeral=True)
+    await i.channel.edit(name=(PRIO[r["priority"]][0] + name)[:90])
+    await i.followup.send("✅", ephemeral=True)
+
+
+@tree.command(name="ticket-priority", description="Set this ticket's priority")
+@app_commands.choices(level=[app_commands.Choice(name="low", value=0), app_commands.Choice(name="normal", value=1), app_commands.Choice(name="high", value=2), app_commands.Choice(name="urgent", value=3)])
+@app_commands.default_permissions(manage_channels=True)
+@app_commands.guild_only()
+async def ticket_priority(i: discord.Interaction, level: app_commands.Choice[int]):
+    r = t_row(i.channel)
+    if not r:
+        return await i.response.send_message("الأمر ده جوه تذكرة بس.", ephemeral=True)
+    if not t_is_staff(i.guild, i.user, r):
+        return await i.response.send_message("للستاف بس.", ephemeral=True)
+    db.execute("UPDATE tickets SET priority=? WHERE channel=?", (level.value, i.channel.id))
+    db.commit()
+    await i.response.send_message(embed=t_embed("🚩 الأولوية", f"{PRIO[level.value][0]} {PRIO[level.value][1]}"))
+    try:
+        await asyncio.wait_for(i.channel.edit(name=t_chname(r["num"], level.value)), timeout=5)
+    except Exception:
+        pass
+
+
+@tree.command(name="ticket-list", description="List open tickets")
+@app_commands.default_permissions(manage_channels=True)
+@app_commands.guild_only()
+async def ticket_list(i: discord.Interaction):
+    rows = db.execute("SELECT * FROM tickets WHERE guild=? AND status='open' ORDER BY priority DESC, ts", (i.guild.id,)).fetchall()
+    txt = "\n".join(f"{PRIO[r['priority']][0] or '▫️'} <#{r['channel']}> <@{r['user']}> {('🙋<@%d>' % r['claimed']) if r['claimed'] else ''}" for r in rows if i.guild.get_channel(r["channel"]))
+    await i.response.send_message(txt or "مفيش تذاكر مفتوحة.", ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
 
 @tree.command(name="ticket-add", description="Add a member to this ticket")
 @app_commands.default_permissions(manage_channels=True)
 @app_commands.guild_only()
 async def ticket_add(i: discord.Interaction, member: discord.Member):
-    if not t_row(i.channel):
+    r = t_row(i.channel)
+    if not r:
         return await i.response.send_message("الأمر ده جوه تذكرة بس.", ephemeral=True)
-    if not t_is_staff(i.guild, i.user):
+    if not t_is_staff(i.guild, i.user, r):
         return await i.response.send_message("للستاف بس.", ephemeral=True)
     await i.channel.set_permissions(member, view_channel=True, send_messages=True, read_message_history=True, attach_files=True)
     await i.response.send_message(embed=t_embed("➕ اتضاف", f"{member.mention} اتضاف للتذكرة."))
@@ -749,12 +1028,13 @@ async def ticket_remove(i: discord.Interaction, member: discord.Member):
     r = t_row(i.channel)
     if not r:
         return await i.response.send_message("الأمر ده جوه تذكرة بس.", ephemeral=True)
-    if not t_is_staff(i.guild, i.user):
+    if not t_is_staff(i.guild, i.user, r):
         return await i.response.send_message("للستاف بس.", ephemeral=True)
     if member.id == r["user"]:
         return await i.response.send_message("مينفعش تشيل صاحب التذكرة.", ephemeral=True)
     await i.channel.set_permissions(member, overwrite=None)
     await i.response.send_message(embed=t_embed("➖ اتشال", f"{member.mention} اتشال من التذكرة."))
+
 
 
 # ================================================================ GIVEAWAYS & ROLES
@@ -1667,12 +1947,26 @@ async def serverstats(i: discord.Interaction):
 # ================================================================ EVENTS
 @bot.event
 async def on_interaction(i: discord.Interaction):
-    if i.type != discord.InteractionType.component or not i.guild:
+    if i.type != discord.InteractionType.component:
         return
     cid = (i.data or {}).get("custom_id", "")
+    if cid.startswith("tkrate:"):
+        try:
+            await rate_ticket(i, cid)
+        except discord.HTTPException:
+            pass
+        return
+    if not i.guild:
+        return
     try:
         if cid == "ticket:open":
-            await open_ticket(i)
+            await i.response.send_modal(TicketModal(0))
+        elif cid == "ticket:type":
+            await t_select(i)
+        elif cid == "ticket:reopen":
+            await reopen_ticket(i)
+        elif cid == "ticket:delete":
+            await delete_ticket(i)
         elif cid == "ticket:close":
             await close_ticket(i)
         elif cid == "ticket:claim":
@@ -1870,6 +2164,7 @@ async def on_message(m: discord.Message):
     if await automod(m):
         return
     act_msg(m)
+    t_touch(m.channel.id)
     g = m.guild.id
     sid = get(g, "suggest")
     if sid and m.channel.id == sid and m.content:
@@ -2202,6 +2497,10 @@ async def background():
             await end_giveaway(g)
         except Exception as e:
             print("giveaway error", e)
+    try:
+        await t_idle_check()
+    except Exception as e:
+        print("ticket idle error", e)
 
 
 if __name__ == "__main__":

@@ -571,7 +571,7 @@ def cn(*keys):
 async def help_cmd(i: discord.Interaction):
     e = discord.Embed(title="N4BD | نبض", color=PURPLE, description="**إدارة. مستويات. اقتصاد. ذكاء اصطناعي.**")
     e.add_field(name="🛡️ الإدارة", value=cn("ban", "unban", "kick", "mute", "unmute", "warn", "warnings", "jail", "unjail", "clear", "lock", "unlock", "lock-list", "case", "cases", "note", "tempbans", "modlog", "delwarn", "clearwarns"), inline=False)
-    e.add_field(name="🤖 الحماية", value=cn("automod setup", "automod status", "automod toggle", "automod set", "automod whitelist", "automod raid-on", "automod raid-off"), inline=False)
+    e.add_field(name="🤖 الحماية", value=cn("automod setup", "automod status", "automod toggle", "automod set", "automod whitelist", "automod raid-on", "automod raid-off", "banned-words", "link-filter"), inline=False)
     e.add_field(name="🏆 المستويات", value=cn("rank", "rankcard", "top", "levels settings", "levels config", "levels reward-add", "levels boost", "levels boost-role", "levels noxp", "levels set-xp"), inline=False)
     e.add_field(name="💰 النقاط والمتجر", value=cn("points", "transfer", "shop", "buy", "shop-add", "shop-remove"), inline=False)
     e.add_field(name="🪙 الاقتصاد والالعاب", value=cn("balance", "daily", "work", "coinflip", "slots", "dice", "rob", "richest", "inventory", "eco-give", "eco-take", "eco-reset"), inline=False)
@@ -1776,7 +1776,7 @@ async def suggest(i: discord.Interaction, text: str):
 # ================================================================ AUTOMOD + ANTI-RAID
 AM_DEFAULT = {"on": False, "spam": True, "dup": True, "mentions": 5, "invites": True, "links": False, "caps": False,
               "action": "mute", "mute_min": 10, "wl_roles": [], "wl_channels": [],
-              "raid": True, "raid_joins": 6, "raid_secs": 10, "raid_min": 10, "min_age_days": 0}
+              "raid": True, "raid_joins": 6, "raid_secs": 10, "raid_min": 10, "min_age_days": 0, "bw_on": True, "bwords": [], "link_allow": []}
 AM_FLAGS = ("on", "spam", "dup", "invites", "links", "caps", "raid")
 am_msgs = {}      # (guild,user) -> list of (ts, content)
 am_joins = {}     # guild -> list of ts
@@ -1820,7 +1820,10 @@ async def am_punish(m: discord.Message, c, reason):
         await m.channel.send(f"{m.author.mention} ⚠️ {reason}", delete_after=6)
     except discord.HTTPException:
         pass
-    await send_log(g, log_embed("🛡️ الحماية", f"{m.author.mention} | {reason}\nالإجراء: {done}\nالروم: {m.channel.mention}", PURPLE))
+    try:
+        await new_case(g, "automod", m.author.id, bot.user.id, f"{reason} | {done}")
+    except Exception:
+        pass
 
 
 async def automod(m: discord.Message) -> bool:
@@ -1843,8 +1846,19 @@ async def automod(m: discord.Message) -> bool:
         await am_punish(m, c, "ممنوع روابط دعوات السيرفرات")
         return True
     if c["links"] and LINK_RE.search(text):
-        await am_punish(m, c, "ممنوع الروابط هنا")
-        return True
+        allow = [a.lower() for a in c.get("link_allow", [])]
+        bad = True
+        if allow:
+            doms = re.findall(r"https?://([^/\s]+)", text, re.I)
+            bad = any(not any(d.lower() == a or d.lower().endswith("." + a) for a in allow) for d in doms)
+        if bad:
+            await am_punish(m, c, "ممنوع الروابط هنا")
+            return True
+    if c.get("bw_on", True) and c.get("bwords"):
+        hit = bw_hit(text, c["bwords"])
+        if hit:
+            await am_punish(m, c, f"كلمة ممنوعة ({hit})")
+            return True
     n_ment = len(set(m.mentions)) + len(m.role_mentions) + (5 if m.mention_everyone else 0)
     if c["mentions"] and n_ment >= c["mentions"]:
         await am_punish(m, c, "منشنات كتير")
@@ -2552,6 +2566,116 @@ async def ai_channel_cmd(i: discord.Interaction, channel: discord.TextChannel = 
         return await i.response.send_message("✅ اتقفل روم الذكاء الاصطناعي. لسه بيرد لما تعمله منشن.", ephemeral=True)
     put(i.guild.id, "ai_channel", channel.id)
     await i.response.send_message(f"✅ نبض هيرد على كل الرسايل في {channel.mention}.", ephemeral=True)
+
+
+# ---------------------------------------------------------------- smart content filter
+FRANCO = str.maketrans({"2": "ا", "3": "ع", "5": "خ", "7": "ح", "8": "غ"})
+L33T = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "8": "b", "@": "a", "$": "s", "!": "i"})
+ARABIZI = str.maketrans({"a": "ا", "b": "ب", "c": "ك", "d": "د", "e": "ي", "f": "ف", "g": "ج", "h": "ه", "i": "ي", "j": "ج", "k": "ك", "l": "ل", "m": "م",
+                         "n": "ن", "o": "و", "p": "ب", "q": "ق", "r": "ر", "s": "س", "t": "ت", "u": "و", "v": "ف", "w": "و", "x": "كس", "y": "ي", "z": "ز",
+                         "2": "ا", "3": "ع", "5": "خ", "7": "ح", "8": "غ"})
+
+
+def _bw_streams(t):
+    b = wnorm(t)
+    return (b.translate(FRANCO), b.translate(L33T))
+
+
+def bw_hit(text, words):
+    """Arabic-aware banned-word match. Folds tashkeel/hamza/ya/ta-marbuta, collapses letter repetition, fuses letters when the message looks letter-spaced (3+ single-char tokens), transliterates franco tokens (with 2/3/5/7/8), and maps leetspeak for Latin words. Short banned words (<3) need a whole-token match to avoid false positives. Returns the matched word or None."""
+    base = wnorm(text)
+    toks = re.findall(r"[0-9a-z\u0600-\u06FF]+", base)
+    flat = set(toks) | {re.sub(r"(.)\1+", r"\1", x) for x in toks}
+    for x in toks:
+        if re.search(r"[23578]", x):
+            tr = re.sub(r"(.)\1+", r"\1", x.translate(ARABIZI))
+            if tr:
+                flat.add(tr)
+    streams = []
+    for st in (base.translate(FRANCO), base.translate(L33T)):
+        toks2 = re.findall(r"[0-9a-z\u0600-\u06FF]+", st)
+        flat2 = flat | set(toks2) | {re.sub(r"(.)\1+", r"\1", x) for x in toks2}
+        comp = re.sub(r"[^0-9a-z\u0600-\u06FF]+", "", st) if sum(1 for x in toks if len(x) == 1) >= 3 else ""
+        streams.append((flat2, " ".join(toks2), comp, re.sub(r"(.)\1{2,}", r"\1", comp)))
+    for w in words:
+        for wi, pw in enumerate(x.strip() for x in _bw_streams(w)):
+            if not pw:
+                continue
+            flat2, joined, comp, compf = streams[wi]
+            if " " in pw:
+                if pw in joined or (comp and pw.replace(" ", "") in comp):
+                    return w
+            elif pw in flat2:
+                return w
+            elif comp and len(pw) >= 3 and (pw in comp or pw in compf):
+                return w
+    return None
+
+
+@tree.command(name="banned-words", description="Banned words list (delete + punish on use)")
+@app_commands.choices(action=[app_commands.Choice(name=x, value=x) for x in ("add", "remove", "list", "enable", "off")])
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def banned_words_cmd(i: discord.Interaction, action: app_commands.Choice[str], word: str = None):
+    c = am_cfg(i.guild.id)
+    lst = list(c.get("bwords", []))
+    a = action.value
+    if a == "list":
+        st = "شغال ✅" if c.get("bw_on", True) else "متوقف ⛔"
+        return await i.response.send_message(f"الحالة: {st} ({len(lst)} كلمة)\n" + ("، ".join(lst[:60]) or "-"), ephemeral=True)
+    if a in ("enable", "off"):
+        c["bw_on"] = a == "enable"
+        am_save(i.guild.id, c)
+        return await i.response.send_message("✅ فلتر الكلمات اشتغل." if a == "enable" else "⛔ فلتر الكلمات اتقفل.", ephemeral=True)
+    w = (word or "").strip()[:40]
+    if not wtokens(w):
+        return await i.response.send_message("❌ اكتب الكلمة.", ephemeral=True)
+    if a == "add":
+        if len(lst) >= 100:
+            return await i.response.send_message("❌ أقصى عدد 100 كلمة.", ephemeral=True)
+        if not any(wnorm(x) == wnorm(w) for x in lst):
+            lst.append(w)
+        c["bwords"] = lst
+        am_save(i.guild.id, c)
+        return await i.response.send_message(f"✅ اضفت **{w}** للكلمات الممنوعة. الرسالة هتتمسح والعضو هيتعاقب حسب اعدادات الحماية.", ephemeral=True)
+    lst = [x for x in lst if wnorm(x) != wnorm(w)]
+    c["bwords"] = lst
+    am_save(i.guild.id, c)
+    await i.response.send_message(f"✅ شيلت **{w}**.", ephemeral=True)
+
+
+@tree.command(name="link-filter", description="Link filter with allowed domains")
+@app_commands.choices(action=[app_commands.Choice(name=x, value=x) for x in ("enable", "off", "allow", "disallow", "list")])
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def link_filter_cmd(i: discord.Interaction, action: app_commands.Choice[str], domain: str = None):
+    c = am_cfg(i.guild.id)
+    allow = list(c.get("link_allow", []))
+    a = action.value
+    if a == "list":
+        st = "شغال ✅" if c.get("links") else "متوقف ⛔"
+        return await i.response.send_message(f"فلتر الروابط: {st}\nالدومينات المسموحة: " + ("، ".join(allow) or "- (يعني كل الروابط ممنوعة)"), ephemeral=True)
+    if a in ("enable", "off"):
+        c["links"] = a == "enable"
+        am_save(i.guild.id, c)
+        extra = " الروابط كلها هتتمسح ما عدا المسموح." if a == "enable" else ""
+        return await i.response.send_message(("✅ فلتر الروابط اشتغل." + extra) if a == "enable" else "⛔ فلتر الروابط اتقفل.", ephemeral=True)
+    d = (domain or "").strip().lower()
+    d = re.sub(r"^https?://", "", d).split("/")[0]
+    if not re.match(r"^[a-z0-9-]+(\.[a-z0-9-]+)+$", d):
+        return await i.response.send_message("❌ اكتب دومين صحيح مثل discord.gg", ephemeral=True)
+    if a == "allow":
+        if len(allow) >= 50:
+            return await i.response.send_message("❌ أقصى عدد 50 دومين.", ephemeral=True)
+        if d not in allow:
+            allow.append(d)
+        c["link_allow"] = allow
+        am_save(i.guild.id, c)
+        return await i.response.send_message(f"✅ سمحت بـ **{d}**.", ephemeral=True)
+    allow = [x for x in allow if x != d]
+    c["link_allow"] = allow
+    am_save(i.guild.id, c)
+    await i.response.send_message(f"✅ شيلت **{d}** من المسموح.", ephemeral=True)
 
 
 # ---------------------------------------------------------------- permission check
@@ -3911,6 +4035,8 @@ AR_CMDS = {
  "automod whitelist": ("استثناء", "استثناء رتبة او روم من الحماية"),
  "automod raid-off": ("ايقاف_الغارة", "ايقاف وضع الحماية من الغارات الان"),
  "automod raid-on": ("تشغيل_الغارة", "تشغيل وضع الحماية من الغارات يدويا"),
+ "banned-words": ("كلمات_ممنوعة", "كلمات ممنوعة تمسح تلقائيا"),
+ "link-filter": ("فلتر_الروابط", "منع الروابط مع دومينات مسموحة"),
  "perm-check": ("فحص_الصلاحيات", "فحص صلاحيات وترتيب رتبة البوت"),
  "wake-words": ("كلمات_النداء", "كلمات تخلي نبض يرد من غير منشن"),
  "autoresponder": ("رد_تلقائي", "اضافة رد تلقائي على كلمة"),
@@ -4006,7 +4132,7 @@ AR_PARAMS = {
  "max_mentions": ("اقصى_منشنات", "اقصى عدد منشنات (0 يقفلها)"), "raid_joins": ("دخول_الغارة", "عدد الداخلين لاعتبارها غارة"),
  "raid_seconds": ("ثواني_الغارة", "خلال كام ثانية"), "raid_minutes": ("دقائق_الحماية", "مدة وضع الحماية بالدقائق"),
  "min_account_age_days": ("اقل_عمر_حساب", "اقل عمر حساب بالايام (0 يقفلها)"),
- "word": ("كلمة", "كلمة النداء"),
+ "word": ("كلمة", "كلمة النداء"), "domain": ("الدومين", "الدومين مثل discord.gg"),
  "trigger": ("الكلمة", "الكلمة اللي بيرد عليها"), "response": ("الرد", "الرد"), "image": ("الصورة", "رابط الصورة"),
  "thumbnail": ("الصورة_المصغرة", "رابط الصورة المصغرة"), "footer": ("التذييل", "نص التذييل"), "prize": ("الجائزة", "الجائزة"),
  "winners": ("عدد_الفائزين", "عدد الفائزين"), "required_role": ("الرتبة_المطلوبة", "لازم يكون معاه الرتبة دي"),
@@ -4027,7 +4153,7 @@ AR_CHOICES = {
  "heads": "صورة", "tails": "كتابة",
  "on": "الحماية", "spam": "سبام", "dup": "تكرار", "invites": "دعوات", "links": "روابط", "caps": "كابيتال", "raid": "غارات",
  "delete": "حذف فقط", "warn": "تحذير", "mute": "كتم", "kick": "طرد", "ban": "حظر", "off": "ايقاف",
- "reset": "رجوع للافتراضي", "enable": "تشغيل", "add": "اضافة", "remove": "حذف", "list": "عرض", "show": "اظهار", "set": "تعيين",
+ "allow": "سماح", "disallow": "الغاء_سماح", "reset": "رجوع للافتراضي", "enable": "تشغيل", "add": "اضافة", "remove": "حذف", "list": "عرض", "show": "اظهار", "set": "تعيين",
  "grey": "رمادي", "blue": "ازرق", "green": "اخضر", "red": "احمر",
  "all": "اعادة سحب الكل", "one": "استبدال فائز",
  "messages": "رسائل", "members": "اعضاء", "roles": "رتب", "channels": "رومات", "voice": "صوت", "bans": "حظر",

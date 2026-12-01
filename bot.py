@@ -326,7 +326,7 @@ async def help_cmd(i: discord.Interaction):
         "**Moderation. Levels. AI chat.**\n\n"
         "🛡️ `/ban` `/unban` `/kick` `/mute` `/unmute` `/warn` `/warnings` `/jail` `/unjail` `/clear` `/lock` `/unlock`\n"
         "🏆 `/rank` `/top` `/points` `/shop` `/buy` `/giveaway`\n"
-        "⚙️ `/setlog` `/welcome` `/leave` `/autorole` `/autoresponder` `/language` `/suggest-setup` `/ticket-setup` `/ticket-config` `/ticket-add` `/ticket-remove`\n"
+        "⚙️ `/setlog` `/welcome` `/leave` `/autorole` `/autoresponder` `/language` `/suggest-setup` `/automod`  `/ticket-setup` `/ticket-config` `/ticket-add` `/ticket-remove`\n"
         "💬 AI: mention the bot in any channel and ask anything.\n\n"
         "Privacy: the bot stores only server settings, points and warnings. AI questions are sent to an AI provider to get a reply and are not saved by the bot."))
     await i.response.send_message(embed=e, ephemeral=True)
@@ -979,6 +979,202 @@ async def suggest(i: discord.Interaction, text: str):
     await i.response.send_message("✅", ephemeral=True)
 
 
+# ================================================================ AUTOMOD + ANTI-RAID
+AM_DEFAULT = {"on": False, "spam": True, "dup": True, "mentions": 5, "invites": True, "links": False, "caps": False,
+              "action": "mute", "mute_min": 10, "wl_roles": [], "wl_channels": [],
+              "raid": True, "raid_joins": 6, "raid_secs": 10, "raid_min": 10, "min_age_days": 0}
+AM_FLAGS = ("on", "spam", "dup", "invites", "links", "caps", "raid")
+am_msgs = {}      # (guild,user) -> list of (ts, content)
+am_joins = {}     # guild -> list of ts
+am_raid_until = {}  # guild -> ts
+INVITE_RE = re.compile(r"(discord\.gg|discord(?:app)?\.com/invite)/[A-Za-z0-9-]+", re.I)
+LINK_RE = re.compile(r"https?://\S+", re.I)
+
+
+def am_cfg(gid):
+    c = dict(AM_DEFAULT)
+    c.update(get(gid, "automod", {}) or {})
+    return c
+
+
+def am_save(gid, c):
+    put(gid, "automod", c)
+
+
+async def am_punish(m: discord.Message, c, reason):
+    g = m.guild
+    try:
+        await m.delete()
+    except discord.HTTPException:
+        pass
+    act = c["action"]
+    done = "حذف الرسالة"
+    try:
+        if act == "mute":
+            await m.author.timeout(dt.timedelta(minutes=c["mute_min"]), reason=f"automod: {reason}")
+            done += f" + كتم {c['mute_min']} دقيقة"
+        elif act == "kick":
+            await m.author.kick(reason=f"automod: {reason}")
+            done += " + طرد"
+        elif act == "warn":
+            db.execute("INSERT INTO warns(guild,user,mod,reason,ts) VALUES (?,?,?,?,?)", (g.id, m.author.id, bot.user.id, f"automod: {reason}", now()))
+            db.commit()
+            done += " + تحذير"
+    except discord.HTTPException:
+        done += " (مقدرتش أعاقبه، تأكد من رتبة البوت)"
+    try:
+        await m.channel.send(f"{m.author.mention} ⚠️ {reason}", delete_after=6)
+    except discord.HTTPException:
+        pass
+    await send_log(g, log_embed("🛡️ Automod", f"{m.author.mention} | {reason}\nالإجراء: {done}\nالروم: {m.channel.mention}", PURPLE))
+
+
+async def automod(m: discord.Message) -> bool:
+    g = m.guild
+    c = am_cfg(g.id)
+    if not c["on"] or not isinstance(m.author, discord.Member):
+        return False
+    a = m.author
+    if a.guild_permissions.manage_guild or a.guild_permissions.administrator:
+        return False
+    if m.channel.id in c["wl_channels"] or any(r.id in c["wl_roles"] for r in a.roles):
+        return False
+    text = m.content or ""
+    t = time.time()
+    k = (g.id, a.id)
+    hist = [x for x in am_msgs.get(k, []) if t - x[0] < 30]
+    hist.append((t, text.lower().strip()))
+    am_msgs[k] = hist
+    if c["invites"] and INVITE_RE.search(text):
+        await am_punish(m, c, "ممنوع روابط دعوات السيرفرات")
+        return True
+    if c["links"] and LINK_RE.search(text):
+        await am_punish(m, c, "ممنوع الروابط هنا")
+        return True
+    n_ment = len(set(m.mentions)) + len(m.role_mentions) + (5 if m.mention_everyone else 0)
+    if c["mentions"] and n_ment >= c["mentions"]:
+        await am_punish(m, c, "منشنات كتير")
+        return True
+    if c["spam"] and sum(1 for x in hist if t - x[0] < 5) >= 6:
+        am_msgs[k] = []
+        await am_punish(m, c, "سبام (رسائل كتير بسرعة)")
+        return True
+    if c["dup"] and text.strip() and sum(1 for x in hist if x[1] == text.lower().strip()) >= 4:
+        am_msgs[k] = []
+        await am_punish(m, c, "تكرار نفس الرسالة")
+        return True
+    if c["caps"] and len(text) >= 15 and sum(ch.isupper() for ch in text) / max(1, sum(ch.isalpha() for ch in text)) > 0.7:
+        await am_punish(m, c, "حروف كابيتال كتير")
+        return True
+    return False
+
+
+async def raid_check(m: discord.Member):
+    g = m.guild
+    c = am_cfg(g.id)
+    if not c["on"] or not c["raid"] or m.bot:
+        return
+    t = time.time()
+    # account age filter
+    if c["min_age_days"] and (discord.utils.utcnow() - m.created_at).days < c["min_age_days"]:
+        try:
+            await m.kick(reason="automod: account too new")
+            await send_log(g, log_embed("🛡️ حساب جديد جداً", f"{m} اتطرد (عمر الحساب أقل من {c['min_age_days']} يوم)", PURPLE))
+        except discord.HTTPException:
+            pass
+        return
+    j = [x for x in am_joins.get(g.id, []) if t - x < c["raid_secs"]]
+    j.append(t)
+    am_joins[g.id] = j
+    if len(j) >= c["raid_joins"] and am_raid_until.get(g.id, 0) < t:
+        am_raid_until[g.id] = t + c["raid_min"] * 60
+        await send_log(g, log_embed("🚨 Raid detected", f"{len(j)} أعضاء دخلوا في {c['raid_secs']} ثانية. وضع الحماية شغال {c['raid_min']} دقيقة: أي حد جديد هيتكتم لحد ما الأدمن يراجع.\nلإيقافه: `/automod raid-off`", 0xFF3B3B))
+    if am_raid_until.get(g.id, 0) > t:
+        try:
+            await m.timeout(dt.timedelta(minutes=c["raid_min"]), reason="automod: raid mode")
+        except discord.HTTPException:
+            pass
+
+
+am = app_commands.Group(name="automod", description="Anti-spam and anti-raid", default_permissions=discord.Permissions(manage_guild=True), guild_only=True)
+tree.add_command(am)
+
+
+@am.command(name="status", description="Show automod settings")
+async def am_status(i: discord.Interaction):
+    c = am_cfg(i.guild.id)
+    yn = lambda b: "✅" if b else "❌"
+    roles = " ".join(f"<@&{r}>" for r in c["wl_roles"]) or "-"
+    chans = " ".join(f"<#{x}>" for x in c["wl_channels"]) or "-"
+    e = discord.Embed(title="🛡️ Automod", color=PURPLE, description=(
+        f"الحالة: {yn(c['on'])}\nسبام: {yn(c['spam'])} | تكرار: {yn(c['dup'])} | دعوات: {yn(c['invites'])} | روابط: {yn(c['links'])} | كابيتال: {yn(c['caps'])}\n"
+        f"حد المنشنات: {c['mentions']} (0 = مقفول)\nالعقوبة: **{c['action']}** (كتم {c['mute_min']} دقيقة)\n"
+        f"Anti-raid: {yn(c['raid'])} ({c['raid_joins']} دخول في {c['raid_secs']}ث، حماية {c['raid_min']} دقيقة)\n"
+        f"أقل عمر حساب: {c['min_age_days']} يوم (0 = مقفول)\nرتب مستثناة: {roles}\nرومات مستثناة: {chans}"))
+    await i.response.send_message(embed=e, ephemeral=True)
+
+
+@am.command(name="setup", description="Turn automod on with safe defaults")
+async def am_setup(i: discord.Interaction):
+    c = am_cfg(i.guild.id)
+    c.update({"on": True, "spam": True, "dup": True, "invites": True, "raid": True})
+    am_save(i.guild.id, c)
+    await i.response.send_message("✅ الـ Automod اشتغل بالإعدادات الافتراضية. اكتب /automod status تشوفها. الأدمن والمستثنيين مش بيتعاقبوا. حط روم لوج بـ /setlog.", ephemeral=True)
+
+
+@am.command(name="toggle", description="Turn a protection on or off")
+@app_commands.choices(feature=[app_commands.Choice(name=x, value=x) for x in AM_FLAGS])
+async def am_toggle(i: discord.Interaction, feature: app_commands.Choice[str], enabled: bool):
+    c = am_cfg(i.guild.id)
+    c[feature.value] = enabled
+    am_save(i.guild.id, c)
+    await i.response.send_message(f"✅ {feature.value}: {'شغال' if enabled else 'مقفول'}", ephemeral=True)
+
+
+@am.command(name="set", description="Change limits and punishment")
+@app_commands.choices(action=[app_commands.Choice(name=x, value=x) for x in ("delete", "warn", "mute", "kick")])
+async def am_set(i: discord.Interaction, action: app_commands.Choice[str] = None, mute_minutes: app_commands.Range[int, 1, 1440] = None,
+                 max_mentions: app_commands.Range[int, 0, 50] = None, raid_joins: app_commands.Range[int, 3, 50] = None,
+                 raid_seconds: app_commands.Range[int, 3, 120] = None, raid_minutes: app_commands.Range[int, 1, 120] = None,
+                 min_account_age_days: app_commands.Range[int, 0, 365] = None):
+    c = am_cfg(i.guild.id)
+    if action:
+        c["action"] = action.value
+    for k, v in (("mute_min", mute_minutes), ("mentions", max_mentions), ("raid_joins", raid_joins), ("raid_secs", raid_seconds),
+                 ("raid_min", raid_minutes), ("min_age_days", min_account_age_days)):
+        if v is not None:
+            c[k] = v
+    am_save(i.guild.id, c)
+    await i.response.send_message("✅ اتحفظت. /automod status للتفاصيل.", ephemeral=True)
+
+
+@am.command(name="whitelist", description="Exempt a role or channel from automod")
+@app_commands.choices(mode=[app_commands.Choice(name="add", value="add"), app_commands.Choice(name="remove", value="remove")])
+async def am_wl(i: discord.Interaction, mode: app_commands.Choice[str], role: discord.Role = None, channel: discord.TextChannel = None):
+    c = am_cfg(i.guild.id)
+    for obj, key in ((role, "wl_roles"), (channel, "wl_channels")):
+        if obj:
+            if mode.value == "add" and obj.id not in c[key]:
+                c[key].append(obj.id)
+            elif mode.value == "remove" and obj.id in c[key]:
+                c[key].remove(obj.id)
+    am_save(i.guild.id, c)
+    await i.response.send_message("✅", ephemeral=True)
+
+
+@am.command(name="raid-off", description="End raid protection mode now")
+async def am_raid_off(i: discord.Interaction):
+    am_raid_until[i.guild.id] = 0
+    await i.response.send_message("✅ وضع الحماية من الريد اتقفل.", ephemeral=True)
+
+
+@am.command(name="raid-on", description="Start raid protection mode manually")
+async def am_raid_on(i: discord.Interaction):
+    c = am_cfg(i.guild.id)
+    am_raid_until[i.guild.id] = time.time() + c["raid_min"] * 60
+    await i.response.send_message(f"🚨 وضع الحماية شغال {c['raid_min']} دقيقة: أي عضو جديد هيتكتم. (يلزم تفعيل anti-raid)", ephemeral=True)
+
+
 # ================================================================ EVENTS
 @bot.event
 async def on_interaction(i: discord.Interaction):
@@ -1182,6 +1378,8 @@ async def on_message(m: discord.Message):
     if not m.guild:
         await dm_info(m)
         return
+    if await automod(m):
+        return
     g = m.guild.id
     sid = get(g, "suggest")
     if sid and m.channel.id == sid and m.content:
@@ -1210,6 +1408,7 @@ async def on_message(m: discord.Message):
 
 @bot.event
 async def on_member_join(m: discord.Member):
+    await raid_check(m)
     w = get(m.guild.id, "welcome")
     if w and w["on"] and (ch := m.guild.get_channel(w["ch"])):
         await ch.send(fmt(w["msg"], m))

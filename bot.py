@@ -269,7 +269,7 @@ async def lock_list(i: discord.Interaction):
     await i.response.send_message("\n".join(lines), ephemeral=True)
 
 
-@tree.command(name="warn", description="Warn a member (escalates if configured with /warn-config)")
+@tree.command(name="warn", description="Warn a member (escalates if configured with /ضبط_التحذيرات)")
 @app_commands.default_permissions(moderate_members=True)
 @app_commands.guild_only()
 async def warn(i: discord.Interaction, member: discord.Member, reason: str = "-"):
@@ -329,16 +329,31 @@ async def autorole(i: discord.Interaction, action: app_commands.Choice[str], rol
     await i.response.send_message(tr(g.id, f"✅ كل عضو جديد هياخد {role.mention}", f"✅ New members will get {role.mention}"), ephemeral=True)
 
 
+def cn(*keys):
+    out = []
+    for k in keys:
+        if k in AR_CMDS:
+            parts = k.split(" ")
+            out.append("`/" + " ".join(AR_CMDS[" ".join(parts[:j + 1])][0] for j in range(len(parts))) + "`")
+    return " ".join(out)
+
+
 @tree.command(name="help", description="Show what N4BD can do")
 async def help_cmd(i: discord.Interaction):
-    e = discord.Embed(title="N4BD | نبض", color=PURPLE, description=(
-        "**Moderation. Levels. AI chat.**\n\n"
-        "🛡️ `/ban` `/unban` `/kick` `/mute` `/unmute` `/warn` `/warnings` `/jail` `/unjail` `/clear` `/lock` `/unlock`\n"
-        "🏆 `/rank` `/top` `/points` `/shop` `/buy` `/giveaway`\n"
-        "⚙️ `/setlog` `/welcome` `/leave` `/autorole` `/autoresponder` `/language` `/suggest-setup` `/automod`  `/ticket-setup` `/ticket-config` `/ticket-type` `/ticket-add` `/ticket-remove` `/ticket-close` `/ticket-reopen` `/ticket-rename` `/ticket-priority` `/ticket-list`\n"
-        "💬 AI: mention the bot in any channel and ask anything.\n\n"
-        "Privacy: the bot stores only server settings, points and warnings. AI questions are sent to an AI provider to get a reply and are not saved by the bot."))
+    e = discord.Embed(title="N4BD | نبض", color=PURPLE, description="**إدارة. مستويات. اقتصاد. ذكاء اصطناعي.**")
+    e.add_field(name="🛡️ الإدارة", value=cn("ban", "unban", "kick", "mute", "unmute", "warn", "warnings", "jail", "unjail", "clear", "lock", "unlock", "lock-list"), inline=False)
+    e.add_field(name="🤖 الحماية", value=cn("automod setup", "automod status", "automod toggle", "automod set", "automod whitelist", "automod raid-on", "automod raid-off"), inline=False)
+    e.add_field(name="🏆 المستويات", value=cn("rank", "rankcard", "top", "levels settings", "levels config", "levels reward-add", "levels boost", "levels boost-role", "levels noxp", "levels set-xp"), inline=False)
+    e.add_field(name="💰 النقاط والمتجر", value=cn("points", "transfer", "shop", "buy", "shop-add", "shop-remove"), inline=False)
+    e.add_field(name="🎉 السحوبات", value=cn("giveaway", "giveaway-end", "giveaway-reroll", "giveaway-list"), inline=False)
+    e.add_field(name="🎭 الرتب", value=cn("reactionrole add", "buttonrole panel", "buttonrole add", "roles-setup", "autorole"), inline=False)
+    e.add_field(name="🎫 التذاكر", value=cn("ticket-setup", "ticket-config", "ticket-type add", "ticket-close", "ticket-reopen", "ticket-priority", "ticket-rename", "ticket-add", "ticket-remove", "ticket-list"), inline=False)
+    e.add_field(name="📊 الإحصائيات والدعوات", value=cn("stats", "serverstats", "invites", "invited-by", "invite-top"), inline=False)
+    e.add_field(name="⚙️ الإعدادات", value=cn("setlog", "logs status", "logs toggle", "welcome", "leave", "autoresponder", "suggest", "suggest-setup", "language", "embed", "backup"), inline=False)
+    e.add_field(name="💬 الذكاء الاصطناعي", value="اعمل منشن للبوت في أي روم واسأله أي حاجة.", inline=False)
+    e.set_footer(text="الخصوصية: البوت بيخزن إعدادات السيرفر والنقاط والتحذيرات بس. اسئلة الذكاء الاصطناعي بتتبعت لمزود الخدمة عشان يرد ومبتتحفظش.")
     await i.response.send_message(embed=e, ephemeral=True)
+
 
 @tree.error
 async def on_tree_error(i: discord.Interaction, err: app_commands.AppCommandError):
@@ -377,7 +392,7 @@ async def get_jail_role(guild):
     rid = get(guild.id, "jail_role")
     role = guild.get_role(rid) if rid else None
     if not role:
-        role = await guild.create_role(name="Jailed", color=discord.Color.dark_grey(), reason="jail setup")
+        role = await guild.create_role(name="مسجون", color=discord.Color.dark_grey(), reason="jail setup")
         put(guild.id, "jail_role", role.id)
     deny = discord.PermissionOverwrite(view_channel=False, send_messages=False, connect=False)
     for ch in guild.channels:
@@ -511,7 +526,7 @@ async def top(i: discord.Interaction, period: app_commands.Choice[str] = None):
     if not rows:
         return await i.response.send_message(tr(i.guild.id, "لسه مفيش نقاط.", "No points yet."), ephemeral=True)
     medals = ["🥇", "🥈", "🥉"] + ["▫️"] * 7
-    text = "\n".join(f"{medals[n]} <@{r['user']}> - **{r['p']}** XP" + (f" (LVL {level_of(r['p'])})" if col == "total" else "") for n, r in enumerate(rows))
+    text = "\n".join(f"{medals[n]} <@{r['user']}> - **{r['p']}** خبرة" + (f" (مستوى {level_of(r['p'])})" if col == "total" else "") for n, r in enumerate(rows))
     await i.response.send_message(embed=discord.Embed(title="🏆 " + tr(i.guild.id, "المتصدرين", "Leaderboard"), description=text, color=GREEN))
 
 
@@ -536,7 +551,7 @@ async def shop(i: discord.Interaction):
     rows = db.execute("SELECT * FROM shop WHERE guild=?", (i.guild.id,)).fetchall()
     if not rows:
         return await i.response.send_message(tr(i.guild.id, "المتجر فاضي.", "The shop is empty."), ephemeral=True)
-    em = discord.Embed(title="🛒 " + tr(i.guild.id, "المتجر", "Shop"), color=GREEN, description=tr(i.guild.id, "اشتري بـ /buy", "Buy with /buy"))
+    em = discord.Embed(title="🛒 " + tr(i.guild.id, "المتجر", "Shop"), color=GREEN, description=tr(i.guild.id, "اشتري بـ /شراء", "Buy with /شراء"))
     for r in rows:
         em.add_field(name=f"{r['name']} - {r['price']} 💰", value=(r["descr"] or "-") + (f"\n<@&{r['role']}>" if r["role"] else ""), inline=False)
     await i.response.send_message(embed=em)
@@ -616,7 +631,7 @@ def t_touch(channel_id):
 
 
 def t_chname(num, prio):
-    return f"{PRIO[prio][0]}ticket-{num:04d}"
+    return f"{PRIO[prio][0]}تذكرة-{num:04d}"
 
 
 @tree.command(name="ticket-config", description="Configure tickets: category, support role, log channel, limits, inactivity")
@@ -658,10 +673,10 @@ async def tt_add(i: discord.Interaction, label: app_commands.Range[str, 1, 40], 
     db.execute("INSERT INTO ticket_types(guild,label,emoji,descr,role,category) VALUES(?,?,?,?,?,?)",
                (i.guild.id, label, emoji, description, support_role.id if support_role else None, category.id if category else None))
     db.commit()
-    await i.response.send_message("✅ اتضاف. نزّل اللوحة من جديد بـ /ticket-setup.", ephemeral=True)
+    await i.response.send_message("✅ اتضاف. نزّل اللوحة من جديد بـ /تذكرة_لوحة.", ephemeral=True)
 
 
-@tkt.command(name="remove", description="Remove a ticket category by its number from /ticket-type list")
+@tkt.command(name="remove", description="Remove a ticket category by its number from /انواع_التذاكر قائمة")
 async def tt_rem(i: discord.Interaction, id: int):
     db.execute("DELETE FROM ticket_types WHERE id=? AND guild=?", (id, i.guild.id))
     db.commit()
@@ -1074,7 +1089,7 @@ async def giveaway(i: discord.Interaction, prize: str, duration: str, winners: a
         desc += "\n" + tr(i.guild.id, f"عمر الحساب {min_account_days}+ يوم", f"Account age {min_account_days}+ days")
     if bonus_role:
         desc += "\n" + tr(i.guild.id, f"{bonus_role.mention} معاه x{bonus_entries} فرص", f"{bonus_role.mention} get x{bonus_entries} entries")
-    desc += f"\nHost: {i.user.mention}"
+    desc += f"\nالمنظم: {i.user.mention}"
     v = discord.ui.View(timeout=None)
     v.add_item(discord.ui.Button(label=tr(i.guild.id, "دخول", "Enter"), emoji="🎉", style=discord.ButtonStyle.primary, custom_id="gw:enter"))
     m = await ch.send(embed=discord.Embed(title=f"🎉 {prize}", description=desc, color=GREEN), view=v)
@@ -1362,7 +1377,7 @@ async def am_punish(m: discord.Message, c, reason):
         await m.channel.send(f"{m.author.mention} ⚠️ {reason}", delete_after=6)
     except discord.HTTPException:
         pass
-    await send_log(g, log_embed("🛡️ Automod", f"{m.author.mention} | {reason}\nالإجراء: {done}\nالروم: {m.channel.mention}", PURPLE))
+    await send_log(g, log_embed("🛡️ الحماية", f"{m.author.mention} | {reason}\nالإجراء: {done}\nالروم: {m.channel.mention}", PURPLE))
 
 
 async def automod(m: discord.Message) -> bool:
@@ -1424,7 +1439,7 @@ async def raid_check(m: discord.Member):
     am_joins[g.id] = j
     if len(j) >= c["raid_joins"] and am_raid_until.get(g.id, 0) < t:
         am_raid_until[g.id] = t + c["raid_min"] * 60
-        await send_log(g, log_embed("🚨 Raid detected", f"{len(j)} أعضاء دخلوا في {c['raid_secs']} ثانية. وضع الحماية شغال {c['raid_min']} دقيقة: أي حد جديد هيتكتم لحد ما الأدمن يراجع.\nلإيقافه: `/automod raid-off`", 0xFF3B3B))
+        await send_log(g, log_embed("🚨 تم اكتشاف غارة", f"{len(j)} أعضاء دخلوا في {c['raid_secs']} ثانية. وضع الحماية شغال {c['raid_min']} دقيقة: أي حد جديد هيتكتم لحد ما الأدمن يراجع.\nلإيقافه: `/الحماية ايقاف_الغارة`", 0xFF3B3B))
     if am_raid_until.get(g.id, 0) > t:
         try:
             await m.timeout(dt.timedelta(minutes=c["raid_min"]), reason="automod: raid mode")
@@ -1455,7 +1470,7 @@ async def am_setup(i: discord.Interaction):
     c = am_cfg(i.guild.id)
     c.update({"on": True, "spam": True, "dup": True, "invites": True, "raid": True})
     am_save(i.guild.id, c)
-    await i.response.send_message("✅ الـ Automod اشتغل بالإعدادات الافتراضية. اكتب /automod status تشوفها. الأدمن والمستثنيين مش بيتعاقبوا. حط روم لوج بـ /setlog.", ephemeral=True)
+    await i.response.send_message("✅ الـ Automod اشتغل بالإعدادات الافتراضية. اكتب /الحماية حالة تشوفها. الأدمن والمستثنيين مش بيتعاقبوا. حط روم لوج بـ /قناة_السجل.", ephemeral=True)
 
 
 @am.command(name="toggle", description="Turn a protection on or off")
@@ -1481,7 +1496,7 @@ async def am_set(i: discord.Interaction, action: app_commands.Choice[str] = None
         if v is not None:
             c[k] = v
     am_save(i.guild.id, c)
-    await i.response.send_message("✅ اتحفظت. /automod status للتفاصيل.", ephemeral=True)
+    await i.response.send_message("✅ اتحفظت. /الحماية حالة للتفاصيل.", ephemeral=True)
 
 
 @am.command(name="whitelist", description="Exempt a role or channel from automod")
@@ -1595,14 +1610,87 @@ async def grant_xp(m: discord.Message):
             pass
 
 
-def ascii_name(s):
-    s = "".join(ch for ch in s if ord(ch) < 128).strip()
-    return s[:20] or "Member"
+FONT_DIR = os.path.dirname(DB_PATH) or "."
+FONTS = {"lat": (os.path.join(FONT_DIR, "Cairo.ttf"), "https://raw.githubusercontent.com/google/fonts/main/ofl/cairo/Cairo%5Bslnt%2Cwght%5D.ttf"),
+         "ar": (os.path.join(FONT_DIR, "NotoSansArabic-Bold.ttf"), "https://github.com/notofonts/noto-fonts/raw/main/hinted/ttf/NotoSansArabic/NotoSansArabic-Bold.ttf")}
+try:
+    import arabic_reshaper
+    from bidi.algorithm import get_display
+except Exception:
+    try:
+        import subprocess, sys
+        subprocess.run([sys.executable, "-m", "pip", "install", "--user", "-q", "arabic-reshaper", "python-bidi"], timeout=240)
+        import arabic_reshaper
+        from bidi.algorithm import get_display
+    except Exception as _e:
+        arabic_reshaper = None
+        print("arabic shaping unavailable", _e)
+
+
+def has_raqm():
+    try:
+        from PIL import features
+        return bool(features.check("raqm"))
+    except Exception:
+        return False
+
+
+def shape(t):
+    t = str(t)
+    if has_raqm():
+        return t
+    if arabic_reshaper:
+        try:
+            return get_display(arabic_reshaper.reshape(t))
+        except Exception:
+            return t
+    return t
+
+
+async def ensure_fonts():
+    ok_all = True
+    for key, (path, url) in FONTS.items():
+        if os.path.exists(path) and os.path.getsize(path) > 10000:
+            continue
+        try:
+            async with aiohttp.ClientSession() as s:
+                async with s.get(url, timeout=aiohttp.ClientTimeout(total=30)) as resp:
+                    data = await resp.read()
+            if len(data) > 10000:
+                with open(path, "wb") as f:
+                    f.write(data)
+            else:
+                ok_all = False
+        except Exception as e:
+            print("font download error", key, e)
+            ok_all = False
+    return ok_all
+
+
+def draw_text(d, x, y, text, size, fill, right=False, right_edge=0):
+    """Draws Arabic/Latin mixed text. With raqm it is one call; otherwise reshaped text is drawn per character with the font that has the glyph."""
+    try:
+        lat = ImageFont.truetype(FONTS["lat"][0], size)
+        ar = ImageFont.truetype(FONTS["ar"][0], size)
+    except Exception:
+        lat = ar = ImageFont.load_default(size=size)
+    if has_raqm():
+        w = d.textlength(text, font=lat)
+        d.text((right_edge - w if right else x, y), text, font=lat, fill=fill)
+        return
+    t = shape(text)
+    parts = [(ch, lat if ord(ch) < 0x250 or ch in "#/()%-.:" else ar) for ch in t]
+    w = sum(d.textlength(ch, font=f) for ch, f in parts)
+    cx = right_edge - w if right else x
+    for ch, f in parts:
+        d.text((cx, y), ch, font=f, fill=fill)
+        cx += d.textlength(ch, font=f)
 
 
 async def make_card(m: discord.Member, r, lv, pos, color):
     if Image is None:
         return None
+    await ensure_fonts()
     lo, hi = need_for(lv), need_for(lv + 1)
     frac = max(0, min(1, (r["total"] - lo) / (hi - lo)))
     W, H = 800, 240
@@ -1618,18 +1706,13 @@ async def make_card(m: discord.Member, r, lv, pos, color):
         img.paste(av, (40, 50), mask)
     except Exception:
         pass
-    def F(n):
-        try:
-            return ImageFont.load_default(size=n)
-        except Exception:
-            return ImageFont.load_default()
-    d.text((210, 45), ascii_name(m.display_name), font=F(38), fill=(255, 255, 255))
-    d.text((210, 100), f"LEVEL {lv}", font=F(30), fill=color)
-    d.text((420, 100), f"RANK #{pos}", font=F(30), fill=(220, 220, 230))
-    d.rounded_rectangle((210, 160, 750, 190), 15, fill=(60, 54, 84))
+    draw_text(d, 0, 35, m.display_name[:24], 38, (255, 255, 255), True, W - 50)
+    draw_text(d, 0, 95, f"المستوى {lv}", 30, color, True, W - 50)
+    draw_text(d, 210, 95, f"الترتيب #{pos}", 30, (220, 220, 230))
+    d.rounded_rectangle((210, 150, 750, 180), 15, fill=(60, 54, 84))
     if frac > 0:
-        d.rounded_rectangle((210, 160, 210 + int(540 * frac), 190), 15, fill=color)
-    d.text((210, 198), f"{r['total'] - lo} / {hi - lo} XP   (total {r['total']})", font=F(20), fill=(190, 190, 205))
+        d.rounded_rectangle((750 - int(540 * frac), 150, 750, 180), 15, fill=color)
+    draw_text(d, 0, 188, f"{r['total'] - lo} / {hi - lo} خبرة   (الاجمالي {r['total']})", 22, (190, 190, 205), True, W - 50)
     buf = io.BytesIO()
     img.save(buf, "PNG")
     buf.seek(0)
@@ -1662,7 +1745,7 @@ async def rank(i: discord.Interaction, member: discord.Member = None):
     await i.followup.send(embed=em)
 
 
-lvg = app_commands.Group(name="levels", description="Levels settings", default_permissions=discord.Permissions(manage_guild=True), guild_only=True)
+lvg = app_commands.Group(name="levels", description="اعدادات المستويات", default_permissions=discord.Permissions(manage_guild=True), guild_only=True)
 tree.add_command(lvg)
 
 
@@ -1835,7 +1918,7 @@ async def inv_track_join(m: discord.Member):
     db.execute("UPDATE jl SET joins=joins+1 WHERE guild=? AND day=?", (g.id, today()))
     db.commit()
     who = f"<@{inviter}>" if inviter else "مش معروف (رابط مخصص/ديسكفري)"
-    await lg(g, "members", log_embed("📨 Invite used", f"{m.mention} دخل بدعوة {who}" + (f" (`{code}`)" if code else "")))
+    await lg(g, "members", log_embed("📨 دعوة مستخدمة", f"{m.mention} دخل بدعوة {who}" + (f" (`{code}`)" if code else "")))
 
 
 def inv_track_leave(m):
@@ -2113,18 +2196,18 @@ async def dm_info(m: discord.Message):
     except Exception:
         owner = OWNER_NAME_FALLBACK
     e = discord.Embed(title="N4BD | نبض", color=PURPLE,
-        description=("**Moderation. Levels. AI chat.**\nBuilt for communities that move fast.\n\n"
+        description=("**إدارة. مستويات. اقتصاد. ذكاء اصطناعي.**\n\n"
                      "أنا نبض، بوت عربي مجاني بيدير سيرفرك وبيرد عليك كمان بذكاء اصطناعي.\n\n"
                      "• 🛡️ حماية وإدارة: حظر، طرد، تحذيرات، كتم، قفل القنوات\n"
                      "• 🏆 مستويات ونقاط ومتجر رتب وجيف أواي\n"
                      "• 👋 ترحيب ورتبة تلقائية للأعضاء الجداد\n"
                      "• 💬 دردشة ذكية: اعمل منشن للبوت واسأله أي حاجة\n\n"
-                     "اكتب `/help` في أي سيرفر فيه البوت وشوف كل الأوامر."))
-    e.add_field(name="Owner", value=owner, inline=True)
-    e.add_field(name="Add N4BD", value="Use the button below", inline=True)
-    e.set_footer(text="Free, 24/7")
+                     "اكتب `/مساعدة` في أي سيرفر فيه البوت وشوف كل الأوامر."))
+    e.add_field(name="المالك", value=owner, inline=True)
+    e.add_field(name="أضف نبض", value="استخدم الزرار تحت", inline=True)
+    e.set_footer(text="مجاني، شغال 24/7")
     view = discord.ui.View()
-    view.add_item(discord.ui.Button(label="Add N4BD to your server", style=discord.ButtonStyle.link, url=invite_url()))
+    view.add_item(discord.ui.Button(label="أضف نبض لسيرفرك", style=discord.ButtonStyle.link, url=invite_url()))
     try:
         await m.channel.send(embed=e, view=view)
     except discord.HTTPException:
@@ -2199,7 +2282,7 @@ async def on_member_join(m: discord.Member):
             await m.add_roles(arole, reason="autorole")
         except discord.HTTPException as e:
             print("autorole error", e)
-    await lg(m.guild, "members", log_embed("➕ Member joined", f"{m.mention} ({m})\nعمر الحساب: <t:{int(m.created_at.timestamp())}:R>"))
+    await lg(m.guild, "members", log_embed("➕ عضو دخل", f"{m.mention} ({m})\nعمر الحساب: <t:{int(m.created_at.timestamp())}:R>"))
     j = db.execute("SELECT 1 FROM jails WHERE guild=? AND user=?", (m.guild.id, m.id)).fetchone()
     if j and (rid := get(m.guild.id, "jail_role")) and (role := m.guild.get_role(rid)):
         await m.add_roles(role, reason="still jailed")
@@ -2211,7 +2294,7 @@ async def on_member_remove(m: discord.Member):
     if w and w["on"] and (ch := m.guild.get_channel(w["ch"])):
         await ch.send(fmt(w["msg"], m))
     inv_track_leave(m)
-    await lg(m.guild, "members", log_embed("➖ Member left", f"{m} ({m.id})"))
+    await lg(m.guild, "members", log_embed("➖ عضو خرج", f"{m} ({m.id})"))
 
 
 # ================================================================ REACTION ROLES + BUTTON ROLES + FULL LOGGING
@@ -2241,7 +2324,7 @@ def by(u):
     return f"\nبواسطة: {u.mention}" if u else ""
 
 
-logs_g = app_commands.Group(name="logs", description="Server logging", default_permissions=discord.Permissions(manage_guild=True), guild_only=True)
+logs_g = app_commands.Group(name="logs", description="سجلات السيرفر", default_permissions=discord.Permissions(manage_guild=True), guild_only=True)
 tree.add_command(logs_g)
 
 
@@ -2250,7 +2333,7 @@ async def logs_status(i: discord.Interaction):
     off = get(i.guild.id, "log_off", []) or []
     cid = get(i.guild.id, "log_channel")
     t = "\n".join(f"{'❌' if c in off else '✅'} {c}" for c in LOG_CATS)
-    await i.response.send_message(f"روم اللوج: {('<#%d>' % cid) if cid else 'مش محدد، استخدم /setlog'}\n{t}", ephemeral=True)
+    await i.response.send_message(f"روم اللوج: {('<#%d>' % cid) if cid else 'مش محدد، استخدم /قناة_السجل'}\n{t}", ephemeral=True)
 
 
 @logs_g.command(name="toggle", description="Turn a log type on or off")
@@ -2268,19 +2351,19 @@ async def on_member_update(a: discord.Member, b: discord.Member):
         add = [r for r in b.roles if r not in a.roles]
         rem = [r for r in a.roles if r not in b.roles]
         txt = "\n".join([f"➕ {r.mention}" for r in add] + [f"➖ {r.mention}" for r in rem])
-        await lg(b.guild, "roles", log_embed("🎭 Member roles changed", f"{b.mention}\n{txt}"))
+        await lg(b.guild, "roles", log_embed("🎭 تغيّرت رتب عضو", f"{b.mention}\n{txt}"))
     if a.nick != b.nick:
-        await lg(b.guild, "members", log_embed("📝 Nickname changed", f"{b.mention}\n{a.nick or '-'} ➜ {b.nick or '-'}"))
+        await lg(b.guild, "members", log_embed("📝 تغيّر اللقب", f"{b.mention}\n{a.nick or '-'} ➜ {b.nick or '-'}"))
 
 
 @bot.event
 async def on_guild_role_create(r):
-    await lg(r.guild, "roles", log_embed("🆕 Role created", f"{r.mention} ({r.name})"))
+    await lg(r.guild, "roles", log_embed("🆕 رتبة جديدة", f"{r.mention} ({r.name})"))
 
 
 @bot.event
 async def on_guild_role_delete(r):
-    await lg(r.guild, "roles", log_embed("🗑️ Role deleted", f"{r.name}" + by(await audit_who(r.guild, discord.AuditLogAction.role_delete, r.id)), 0xFF4040))
+    await lg(r.guild, "roles", log_embed("🗑️ رتبة اتحذفت", f"{r.name}" + by(await audit_who(r.guild, discord.AuditLogAction.role_delete, r.id)), 0xFF4040))
 
 
 @bot.event
@@ -2293,17 +2376,17 @@ async def on_guild_role_update(a, b):
     if a.color != b.color:
         ch.append("اللون اتغير")
     if ch:
-        await lg(b.guild, "roles", log_embed("🛠️ Role updated", f"{b.mention}\n" + "\n".join(ch)))
+        await lg(b.guild, "roles", log_embed("🛠️ رتبة اتعدلت", f"{b.mention}\n" + "\n".join(ch)))
 
 
 @bot.event
 async def on_guild_channel_create(c):
-    await lg(c.guild, "channels", log_embed("🆕 Channel created", f"{c.mention} ({c.name})"))
+    await lg(c.guild, "channels", log_embed("🆕 روم جديد", f"{c.mention} ({c.name})"))
 
 
 @bot.event
 async def on_guild_channel_delete(c):
-    await lg(c.guild, "channels", log_embed("🗑️ Channel deleted", f"#{c.name}" + by(await audit_who(c.guild, discord.AuditLogAction.channel_delete, c.id)), 0xFF4040))
+    await lg(c.guild, "channels", log_embed("🗑️ روم اتحذف", f"#{c.name}" + by(await audit_who(c.guild, discord.AuditLogAction.channel_delete, c.id)), 0xFF4040))
 
 
 @bot.event
@@ -2316,7 +2399,7 @@ async def on_guild_channel_update(a, b):
     if a.overwrites != b.overwrites:
         ch.append("الصلاحيات اتغيرت")
     if ch:
-        await lg(b.guild, "channels", log_embed("🛠️ Channel updated", f"{b.mention}\n" + "\n".join(ch)))
+        await lg(b.guild, "channels", log_embed("🛠️ روم اتعدل", f"{b.mention}\n" + "\n".join(ch)))
 
 
 @bot.event
@@ -2333,42 +2416,42 @@ async def on_voice_state_update(m, a, b):
         t = f"🔇 خرج من {a.channel.mention}"
     else:
         t = f"🔁 انتقل {a.channel.mention} ➜ {b.channel.mention}"
-    await lg(m.guild, "voice", log_embed("🎙️ Voice", f"{m.mention} {t}"))
+    await lg(m.guild, "voice", log_embed("🎙️ الصوت", f"{m.mention} {t}"))
 
 
 @bot.event
 async def on_bulk_message_delete(msgs):
     if msgs and msgs[0].guild:
-        await lg(msgs[0].guild, "messages", log_embed("🧹 Bulk delete", f"{len(msgs)} رسالة اتمسحت في {msgs[0].channel.mention}", 0xFF4040))
+        await lg(msgs[0].guild, "messages", log_embed("🧹 مسح جماعي", f"{len(msgs)} رسالة اتمسحت في {msgs[0].channel.mention}", 0xFF4040))
 
 
 @bot.event
 async def on_message_delete(m: discord.Message):
     if m.guild and not m.author.bot:
         att = ("\n" + "\n".join(a.url for a in m.attachments)) if m.attachments else ""
-        await lg(m.guild, "messages", log_embed("🗑️ Message deleted", f"{m.author.mention} in {m.channel.mention}\n{m.content or '(no text)'}{att}", 0xFF4040))
+        await lg(m.guild, "messages", log_embed("🗑️ رسالة اتمسحت", f"{m.author.mention} في {m.channel.mention}\n{m.content or '(بدون نص)'}{att}", 0xFF4040))
 
 
 @bot.event
 async def on_message_edit(a: discord.Message, b: discord.Message):
     if a.guild and not a.author.bot and a.content != b.content:
-        await lg(a.guild, "messages", log_embed("✏️ Message edited", f"{a.author.mention} in {a.channel.mention} [Jump]({b.jump_url})\n**Before:** {a.content[:1500]}\n**After:** {b.content[:1500]}"))
+        await lg(a.guild, "messages", log_embed("✏️ رسالة اتعدلت", f"{a.author.mention} في {a.channel.mention} [انتقال]({b.jump_url})\n**قبل:** {a.content[:1500]}\n**بعد:** {b.content[:1500]}"))
 
 
 @bot.event
 async def on_member_ban(guild, user):
-    await lg(guild, "bans", log_embed("🔨 Member banned", f"{user} ({user.id})" + by(await audit_who(guild, discord.AuditLogAction.ban, user.id)), 0xFF4040))
+    await lg(guild, "bans", log_embed("🔨 عضو اتحظر", f"{user} ({user.id})" + by(await audit_who(guild, discord.AuditLogAction.ban, user.id)), 0xFF4040))
 
 
 @bot.event
 async def on_member_unban(guild, user):
-    await lg(guild, "bans", log_embed("♻️ Member unbanned", f"{user} ({user.id})" + by(await audit_who(guild, discord.AuditLogAction.unban, user.id))))
+    await lg(guild, "bans", log_embed("♻️ فك حظر عضو", f"{user} ({user.id})" + by(await audit_who(guild, discord.AuditLogAction.unban, user.id))))
 
 
 # ---- reaction roles
 db.execute("CREATE TABLE IF NOT EXISTS rr(guild INTEGER, msg INTEGER, emoji TEXT, role INTEGER, PRIMARY KEY(guild,msg,emoji))")
 db.commit()
-rrg = app_commands.Group(name="reactionrole", description="Reaction roles", default_permissions=discord.Permissions(manage_roles=True), guild_only=True)
+rrg = app_commands.Group(name="reactionrole", description="رتب بالتفاعل", default_permissions=discord.Permissions(manage_roles=True), guild_only=True)
 tree.add_command(rrg)
 
 
@@ -2432,7 +2515,7 @@ async def on_raw_reaction_remove(p):
 
 
 # ---- button roles (extend a panel, colors, emoji)
-brg = app_commands.Group(name="buttonrole", description="Button roles", default_permissions=discord.Permissions(manage_roles=True), guild_only=True)
+brg = app_commands.Group(name="buttonrole", description="رتب بالازرار", default_permissions=discord.Permissions(manage_roles=True), guild_only=True)
 tree.add_command(brg)
 
 
@@ -2445,7 +2528,7 @@ async def br_panel(i: discord.Interaction, role: discord.Role, title: str = None
     v = discord.ui.View(timeout=None)
     v.add_item(make_rbtn(role, emoji, color.value if color else "grey"))
     m = await (channel or i.channel).send(embed=discord.Embed(title=title or "🎭 اختار رتبك", color=PURPLE, description=description or "اضغط على زرار لأخذ الرتبة أو شيلها."), view=v)
-    await i.response.send_message(f"✅ اتعملت. أضف رتب بـ /buttonrole add message_id:{m.id}", ephemeral=True)
+    await i.response.send_message(f"✅ اتعملت. أضف رتب بـ /رتب_ازرار اضافة message_id:{m.id}", ephemeral=True)
 
 
 STY = {"grey": discord.ButtonStyle.secondary, "blue": discord.ButtonStyle.primary, "green": discord.ButtonStyle.success, "red": discord.ButtonStyle.danger}
@@ -2501,6 +2584,164 @@ async def background():
         await t_idle_check()
     except Exception as e:
         print("ticket idle error", e)
+
+
+# ================================================================ ARABIC COMMAND NAMES
+AR_CMDS = {
+ "automod": ("الحماية", "حماية السيرفر من السبام والغارات"),
+ "automod status": ("حالة", "عرض اعدادات الحماية"),
+ "automod setup": ("تفعيل", "تشغيل الحماية بالاعدادات الافتراضية"),
+ "automod toggle": ("تبديل", "تشغيل او ايقاف ميزة حماية"),
+ "automod set": ("ضبط", "تغيير الحدود والعقوبة"),
+ "automod whitelist": ("استثناء", "استثناء رتبة او روم من الحماية"),
+ "automod raid-off": ("ايقاف_الغارة", "ايقاف وضع الحماية من الغارات الان"),
+ "automod raid-on": ("تشغيل_الغارة", "تشغيل وضع الحماية من الغارات يدويا"),
+ "autoresponder": ("رد_تلقائي", "اضافة رد تلقائي على كلمة"),
+ "autorole": ("رتبة_تلقائية", "رتبة تتعطى تلقائيا للاعضاء الجدد"),
+ "backup": ("نسخة_احتياطية", "نسخة احتياطية من الرتب والرومات"),
+ "ban": ("حظر", "حظر عضو من السيرفر"),
+ "buttonrole": ("رتب_ازرار", "رتب بالازرار"),
+ "buttonrole panel": ("لوحة", "عمل لوحة رتب بالازرار"),
+ "buttonrole add": ("اضافة", "اضافة رتبة للوحة موجودة"),
+ "buy": ("شراء", "شراء منتج من المتجر"),
+ "clear": ("مسح", "مسح رسائل من الروم"),
+ "embed": ("ايمبد", "ارسال رسالة ايمبد منسقة"),
+ "giveaway": ("سحب", "عمل سحب على جايزة بشروط"),
+ "giveaway-end": ("انهاء_سحب", "انهاء سحب شغال واختيار الفائزين"),
+ "giveaway-list": ("قائمة_السحوبات", "عرض السحوبات الشغالة"),
+ "giveaway-reroll": ("اعادة_سحب", "اعادة اختيار فائز او فائزين"),
+ "help": ("مساعدة", "عرض اوامر نبض"),
+ "invite-top": ("اعلى_المدعوين", "اكتر الناس دعوة للسيرفر"),
+ "invited-by": ("دعاه", "مين دعا العضو ده"),
+ "invites": ("دعوات", "عدد الناس اللي دعاهم العضو"),
+ "jail": ("سجن", "سجن عضو وتقييد وصوله للرومات"),
+ "kick": ("طرد", "طرد عضو من السيرفر"),
+ "language": ("اللغة", "تغيير لغة البوت"),
+ "leave": ("رسالة_المغادرة", "ضبط رسالة المغادرة"),
+ "levels": ("المستويات", "اعدادات المستويات"),
+ "levels settings": ("الاعدادات", "عرض اعدادات المستويات"),
+ "levels config": ("ضبط", "تغيير اعدادات المستويات"),
+ "levels reward-add": ("اضافة_جائزة", "رتبة تتعطى عند الوصول لمستوى"),
+ "levels reward-remove": ("حذف_جائزة", "حذف جائزة مستوى"),
+ "levels boost": ("تعزيز", "مضاعفة الخبرة في السيرفر لفترة"),
+ "levels boost-role": ("تعزيز_رتبة", "مضاعف خبرة دائم لرتبة"),
+ "levels noxp": ("منع_خبرة", "منع الخبرة في روم او لرتبة"),
+ "levels set-xp": ("ضبط_خبرة", "تحديد خبرة عضو"),
+ "levels reset": ("تصفير", "تصفير خبرة عضو"),
+ "levels sync-rewards": ("مزامنة_الجوائز", "اعطاء الكل الرتب اللي استحقوها"),
+ "lock": ("قفل", "قفل روم لمدة او لحد ما تفتحه"),
+ "lock-list": ("الرومات_المقفولة", "عرض الرومات المقفولة"),
+ "logs": ("السجلات", "سجلات السيرفر"),
+ "logs status": ("حالة", "عرض انواع السجلات المفعلة"),
+ "logs toggle": ("تبديل", "تشغيل او ايقاف نوع سجل"),
+ "mute": ("كتم", "كتم عضو لمدة"),
+ "points": ("نقاط", "عرض نقاطك او نقاط عضو"),
+ "rank": ("ترتيب", "عرض بطاقة مستواك"),
+ "rankcard": ("بطاقة", "تغيير لون بطاقة المستوى"),
+ "reactionrole": ("رتب_تفاعل", "رتب بالتفاعل"),
+ "reactionrole add": ("اضافة", "تفاعل بايموجي على رسالة عشان تاخد رتبة"),
+ "reactionrole remove": ("حذف", "حذف رتبة تفاعل"),
+ "reactionrole list": ("قائمة", "عرض رتب التفاعل"),
+ "roles-setup": ("لوحة_رتب", "عمل لوحة رتب بالازرار (لحد 5)"),
+ "serverstats": ("احصائيات_السيرفر", "نشاط السيرفر اخر 7 ايام"),
+ "setlog": ("قناة_السجل", "تحديد روم السجلات"),
+ "shop": ("المتجر", "عرض متجر السيرفر"),
+ "shop-add": ("اضافة_منتج", "اضافة منتج للمتجر"),
+ "shop-remove": ("حذف_منتج", "حذف منتج من المتجر"),
+ "stats": ("احصائيات", "احصائيات نشاطك او نشاط عضو"),
+ "suggest": ("اقتراح", "ارسال اقتراح"),
+ "suggest-setup": ("اعداد_الاقتراحات", "تحديد روم الاقتراحات"),
+ "ticket-add": ("تذكرة_اضافة", "اضافة عضو للتذكرة"),
+ "ticket-close": ("تذكرة_اغلاق", "قفل التذكرة بسبب"),
+ "ticket-config": ("تذكرة_اعدادات", "اعدادات التذاكر"),
+ "ticket-list": ("تذكرة_قائمة", "عرض التذاكر المفتوحة"),
+ "ticket-priority": ("تذكرة_اولوية", "تحديد اولوية التذكرة"),
+ "ticket-remove": ("تذكرة_ازالة", "ازالة عضو من التذكرة"),
+ "ticket-rename": ("تذكرة_اسم", "تغيير اسم روم التذكرة"),
+ "ticket-reopen": ("تذكرة_فتح", "اعادة فتح تذكرة مقفولة"),
+ "ticket-setup": ("تذكرة_لوحة", "نشر لوحة التذاكر"),
+ "ticket-type": ("انواع_التذاكر", "انواع التذاكر"),
+ "ticket-type add": ("اضافة", "اضافة نوع تذكرة في القائمة"),
+ "ticket-type remove": ("حذف", "حذف نوع تذكرة"),
+ "ticket-type list": ("قائمة", "عرض انواع التذاكر"),
+ "top": ("المتصدرين", "لوحة المتصدرين"),
+ "transfer": ("تحويل", "تحويل نقاط لعضو"),
+ "unban": ("فك_الحظر", "فك حظر مستخدم"),
+ "unjail": ("فك_السجن", "اخراج عضو من السجن"),
+ "unlock": ("فتح", "فتح روم مقفول"),
+ "unmute": ("فك_الكتم", "فك كتم عضو"),
+ "warn": ("تحذير", "تحذير عضو"),
+ "warn-config": ("ضبط_التحذيرات", "اجراء تلقائي بعد عدد تحذيرات"),
+ "warnings": ("التحذيرات", "عرض تحذيرات عضو"),
+ "welcome": ("رسالة_الترحيب", "ضبط رسالة الترحيب"),
+}
+AR_PARAMS = {
+ "member": ("العضو", "العضو"), "reason": ("السبب", "السبب"), "channel": ("الروم", "الروم"), "role": ("الرتبة", "الرتبة"),
+ "role1": ("الرتبة_1", "الرتبة الاولى"), "role2": ("الرتبة_2", "الرتبة الثانية"), "role3": ("الرتبة_3", "الرتبة الثالثة"),
+ "role4": ("الرتبة_4", "الرتبة الرابعة"), "role5": ("الرتبة_5", "الرتبة الخامسة"),
+ "message_id": ("رقم_الرسالة", "رقم الرسالة (فعل وضع المطور)"), "emoji": ("الايموجي", "الايموجي"), "title": ("العنوان", "العنوان"),
+ "description": ("الوصف", "الوصف"), "text": ("النص", "النص"), "color": ("اللون", "اللون"), "amount": ("العدد", "العدد"),
+ "duration": ("المدة", "المدة مثل 30m او 2h او 1d"), "name": ("الاسم", "الاسم"), "price": ("السعر", "السعر"),
+ "enabled": ("مفعل", "تشغيل او ايقاف"), "action": ("الاجراء", "الاجراء"), "mode": ("النوع", "النوع"), "feature": ("الميزة", "الميزة"),
+ "category": ("التصنيف", "التصنيف"), "mute_minutes": ("دقائق_الكتم", "مدة الكتم بالدقائق"),
+ "max_mentions": ("اقصى_منشنات", "اقصى عدد منشنات (0 يقفلها)"), "raid_joins": ("دخول_الغارة", "عدد الداخلين لاعتبارها غارة"),
+ "raid_seconds": ("ثواني_الغارة", "خلال كام ثانية"), "raid_minutes": ("دقائق_الحماية", "مدة وضع الحماية بالدقائق"),
+ "min_account_age_days": ("اقل_عمر_حساب", "اقل عمر حساب بالايام (0 يقفلها)"),
+ "trigger": ("الكلمة", "الكلمة اللي بيرد عليها"), "response": ("الرد", "الرد"), "image": ("الصورة", "رابط الصورة"),
+ "thumbnail": ("الصورة_المصغرة", "رابط الصورة المصغرة"), "footer": ("التذييل", "نص التذييل"), "prize": ("الجائزة", "الجائزة"),
+ "winners": ("عدد_الفائزين", "عدد الفائزين"), "required_role": ("الرتبة_المطلوبة", "لازم يكون معاه الرتبة دي"),
+ "min_level": ("اقل_مستوى", "اقل مستوى"), "min_messages": ("اقل_رسائل", "اقل عدد رسائل"),
+ "blocked_role": ("الرتبة_الممنوعة", "الرتبة اللي ممنوعة تدخل"), "min_server_days": ("اقل_ايام_بالسيرفر", "اقل ايام في السيرفر"),
+ "min_account_days": ("اقل_عمر_حساب", "اقل عمر حساب بالايام"), "bonus_role": ("رتبة_الحظ", "رتبة بفرص اكتر"),
+ "bonus_entries": ("فرص_الحظ", "عدد الفرص للرتبة"), "lang": ("اللغة", "اللغة"), "message": ("الرسالة", "الرسالة"),
+ "level": ("المستوى", "المستوى"), "multiplier": ("المضاعف", "المضاعف"), "minutes": ("الدقائق", "الدقائق (0 يقفله)"),
+ "xp": ("الخبرة", "الخبرة"), "cooldown": ("الانتظار", "الانتظار بالثواني بين كل خبرة"), "min_xp": ("اقل_خبرة", "اقل خبرة للرسالة"),
+ "max_xp": ("اقصى_خبرة", "اقصى خبرة للرسالة"), "announce_channel": ("روم_الاعلان", "الروم اللي بتتنشر فيه المستويات"),
+ "stack_rewards": ("تجميع_الجوائز", "تجميع الجوائز ولا اعلى جايزة بس"), "period": ("الفترة", "الفترة"),
+ "user_id": ("رقم_المستخدم", "رقم المستخدم"), "count": ("العدد", "عدد التحذيرات"), "mute_hours": ("ساعات_الكتم", "ساعات الكتم"),
+ "support_role": ("رتبة_الدعم", "رتبة فريق الدعم"), "log_channel": ("روم_السجل", "روم السجل"),
+ "max_open": ("اقصى_تذاكر", "اقصى تذاكر مفتوحة للعضو"), "idle_hours": ("ساعات_عدم_النشاط", "قفل تلقائي بعد كام ساعة (0 يقفله)"),
+ "ask_rating": ("طلب_تقييم", "طلب تقييم بعد القفل"), "label": ("الاسم", "اسم النوع"), "id": ("الرقم", "الرقم"),
+}
+AR_CHOICES = {
+ "on": "الحماية", "spam": "سبام", "dup": "تكرار", "invites": "دعوات", "links": "روابط", "caps": "كابيتال", "raid": "غارات",
+ "delete": "حذف فقط", "warn": "تحذير", "mute": "كتم", "kick": "طرد", "ban": "حظر", "off": "ايقاف",
+ "add": "اضافة", "remove": "حذف", "list": "عرض", "show": "اظهار", "set": "تعيين",
+ "grey": "رمادي", "blue": "ازرق", "green": "اخضر", "red": "احمر",
+ "all": "اعادة سحب الكل", "one": "استبدال فائز",
+ "messages": "رسائل", "members": "اعضاء", "roles": "رتب", "channels": "رومات", "voice": "صوت", "bans": "حظر",
+ "total": "طوال الوقت", "week": "الاسبوع", "month": "الشهر",
+ "0": "منخفضة", "1": "عادية", "2": "عالية", "3": "عاجلة",
+}
+
+
+def arabize():
+    def apply(c, path):
+        key = path
+        if key in AR_CMDS:
+            c.name, c.description = AR_CMDS[key][0], AR_CMDS[key][1]
+        if hasattr(c, "commands"):
+            kids = list(c.commands)
+            for s in kids:
+                apply(s, key + " " + s.name)
+            c._children = {s.name: s for s in kids}
+        else:
+            for k, p in c._params.items():
+                if k in AR_PARAMS:
+                    p._rename = AR_PARAMS[k][0]
+                    if not p.description or p.description == "…" or True:
+                        p.description = AR_PARAMS[k][1]
+                for ch in (p.choices or []):
+                    if str(ch.value) in AR_CHOICES:
+                        ch.name = AR_CHOICES[str(ch.value)]
+    for c in list(tree.get_commands()):
+        old = c.name
+        tree.remove_command(old)
+        apply(c, old)
+        tree.add_command(c)
+
+
+arabize()
 
 
 if __name__ == "__main__":

@@ -579,7 +579,7 @@ async def help_cmd(i: discord.Interaction):
     e.add_field(name="🎭 الرتب", value=cn("reactionrole add", "buttonrole panel", "buttonrole add", "roles-setup", "autorole"), inline=False)
     e.add_field(name="🎫 التذاكر", value=cn("ticket-setup", "ticket-config", "ticket-type add", "ticket-close", "ticket-reopen", "ticket-priority", "ticket-rename", "ticket-add", "ticket-remove", "ticket-list"), inline=False)
     e.add_field(name="📊 الإحصائيات والدعوات", value=cn("stats", "serverstats", "invites", "invited-by", "invite-top"), inline=False)
-    e.add_field(name="⚙️ الإعدادات", value=cn("setlog", "logs status", "logs toggle", "welcome", "leave", "autoresponder", "suggest", "suggest-setup", "language", "embed", "backup", "ai-channel", "wake-words", "perm-check"), inline=False)
+    e.add_field(name="⚙️ الإعدادات", value=cn("setlog", "logs status", "logs toggle", "welcome", "leave", "autoresponder", "suggest", "suggest-setup", "language", "embed", "backup", "ai-channel", "wake-words", "perm-check", "translate", "auto-translate"), inline=False)
     e.add_field(name="💬 الذكاء الاصطناعي", value="اعمل منشن للبوت في أي روم واسأله أي حاجة.", inline=False)
     e.set_footer(text="الخصوصية: البوت بيخزن إعدادات السيرفر والنقاط والتحذيرات بس. اسئلة الذكاء الاصطناعي بتتبعت لمزود الخدمة عشان يرد ومبتتحفظش.")
     await i.response.send_message(embed=e, ephemeral=True)
@@ -2568,6 +2568,137 @@ async def ai_channel_cmd(i: discord.Interaction, channel: discord.TextChannel = 
     await i.response.send_message(f"✅ نبض هيرد على كل الرسايل في {channel.mention}.", ephemeral=True)
 
 
+# ---------------------------------------------------------------- translation
+tr_user_hour = {}
+tr_global_hour = []
+TR_USER_PER_HOUR = 25
+TR_GLOBAL_PER_HOUR = 150
+
+
+def tr_quota(uid):
+    t = time.time()
+    tr_global_hour[:] = [x for x in tr_global_hour if t - x < 3600]
+    u = [x for x in tr_user_hour.get(uid, []) if t - x < 3600]
+    tr_user_hour[uid] = u
+    if len(u) >= TR_USER_PER_HOUR or len(tr_global_hour) >= TR_GLOBAL_PER_HOUR:
+        return False
+    u.append(t)
+    tr_global_hour.append(t)
+    return True
+
+
+async def translate_text(text, target):
+    """target 'ar' or 'en'. Gemini first, free Google gtx endpoint as fallback. Returns translation or None."""
+    text = text.strip()[:1000]
+    if not text:
+        return None
+    lang = "Arabic" if target == "ar" else "English"
+    if AI_KEY:
+        try:
+            async with aiohttp.ClientSession() as ses:
+                async with ses.post(AI_URL, json={"model": AI_MODEL, "messages": [
+                        {"role": "system", "content": f"Translate the user text to {lang}. Reply with ONLY the translation, no quotes, no notes."},
+                        {"role": "user", "content": text}], "max_tokens": 500, "temperature": 0},
+                        headers={"Authorization": f"Bearer {AI_KEY}"}, timeout=aiohttp.ClientTimeout(total=25)) as r:
+                    data = await r.json()
+            out = (data.get("choices") or [{}])[0].get("message", {}).get("content", "").strip()
+            if out:
+                return out[:1800]
+        except Exception as e:
+            print("translate gemini error", repr(e)[:150])
+    try:
+        async with aiohttp.ClientSession() as ses:
+            async with ses.get("https://translate.googleapis.com/translate_a/single",
+                               params={"client": "gtx", "sl": "auto", "tl": target, "dt": "t", "q": text},
+                               timeout=aiohttp.ClientTimeout(total=15)) as r:
+                data = await r.json(content_type=None)
+        out = "".join(seg[0] for seg in (data[0] or []) if seg and seg[0]).strip()
+        return out[:1800] or None
+    except Exception as e:
+        print("translate gtx error", repr(e)[:150])
+        return None
+
+
+AR_RE = re.compile(r"[\u0600-\u06FF]")
+
+
+async def auto_translate(m: discord.Message):
+    chs = get(m.guild.id, "translate_channels", []) or []
+    if m.channel.id not in chs or not m.content or m.content.startswith(("/", "!")) or len(m.content.strip()) < 3:
+        return
+    if not m.content.strip(" .,!؟?") or (m.content.startswith("http") and " " not in m.content.strip()):
+        return
+    target = "en" if AR_RE.search(m.content) else "ar"
+    if not tr_quota(m.author.id):
+        return
+    out = await translate_text(m.content, target)
+    if out and wnorm(out) != wnorm(m.content):
+        try:
+            await m.reply(f"🌐 {out}", mention_author=False, allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException:
+            pass
+
+
+@tree.command(name="translate", description="Translate text between Arabic and English")
+@app_commands.choices(lang=[app_commands.Choice(name=x, value=x) for x in ("ar", "en")])
+async def translate_cmd(i: discord.Interaction, text: str, lang: app_commands.Choice[str] = None):
+    target = lang.value if lang else ("en" if AR_RE.search(text) else "ar")
+    if not tr_quota(i.user.id):
+        return await i.response.send_message("⏳ خلصت ترجمتك للساعة دي، جرب بعد شوية.", ephemeral=True)
+    await i.response.defer(ephemeral=True)
+    out = await translate_text(text, target)
+    await i.followup.send(f"🌐 {out}" if out else "❌ الترجمة مش شغالة دلوقتي، جرب تاني.", ephemeral=True)
+
+
+@tree.command(name="auto-translate", description="Auto-translate every message in a channel (ar<->en)")
+@app_commands.choices(action=[app_commands.Choice(name=x, value=x) for x in ("enable", "off", "list")])
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def auto_translate_cmd(i: discord.Interaction, action: app_commands.Choice[str], channel: discord.TextChannel = None):
+    g = i.guild.id
+    chs = list(get(g, "translate_channels", []) or [])
+    a = action.value
+    ch = channel or i.channel
+    if a == "list":
+        return await i.response.send_message("الرومات: " + (" ".join(f"<#{x}>" for x in chs) or "-"), ephemeral=True)
+    if a == "enable":
+        if len(chs) >= 10:
+            return await i.response.send_message("❌ أقصى عدد 10 رومات.", ephemeral=True)
+        if ch.id not in chs:
+            chs.append(ch.id)
+        put(g, "translate_channels", chs)
+        return await i.response.send_message(f"✅ الترجمة التلقائية شغالة في {ch.mention} (عربي <-> انجليزي).", ephemeral=True)
+    chs = [x for x in chs if x != ch.id]
+    put(g, "translate_channels", chs)
+    await i.response.send_message(f"⛔ الترجمة التلقائية اتقفلت في {ch.mention}.", ephemeral=True)
+
+
+async def tr_reaction(p: discord.RawReactionActionEvent):
+    if str(p.emoji) != "\U0001F310" or not p.guild_id:
+        return
+    g = bot.get_guild(p.guild_id)
+    if not g:
+        return
+    m = g.get_member(p.user_id)
+    if not m or m.bot or not tr_quota(p.user_id):
+        return
+    ch = g.get_channel(p.channel_id)
+    if not ch:
+        return
+    try:
+        msg = await ch.fetch_message(p.message_id)
+    except discord.HTTPException:
+        return
+    if not msg.content:
+        return
+    out = await translate_text(msg.content, "en" if AR_RE.search(msg.content) else "ar")
+    if out:
+        try:
+            await msg.reply(f"🌐 {out}", mention_author=False, allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException:
+            pass
+
+
 # ---------------------------------------------------------------- smart content filter
 FRANCO = str.maketrans({"2": "ا", "3": "ع", "5": "خ", "7": "ح", "8": "غ"})
 L33T = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "8": "b", "@": "a", "$": "s", "!": "i"})
@@ -3676,6 +3807,8 @@ async def on_message(m: discord.Message):
         asyncio.create_task(ai_followup_or_chat(m))
     elif AI_KEY and m.content and not m.content.startswith(("/", "!")) and (is_ai_channel(m) or (bot.user in m.mentions) or wake_ok(m)):
         asyncio.create_task(ai_reply(m))
+    if m.content and not m.author.bot:
+        asyncio.create_task(auto_translate(m))
     row = db.execute("SELECT resp FROM autoresp WHERE guild=? AND trig=?", (g, m.content.lower().strip())).fetchone()
     if row:
         await m.reply(row["resp"], mention_author=False)
@@ -3922,6 +4055,10 @@ async def rr_handle(p: discord.RawReactionActionEvent, add):
 @bot.event
 async def on_raw_reaction_add(p):
     await rr_handle(p, True)
+    try:
+        await tr_reaction(p)
+    except Exception as e:
+        print("tr reaction error", repr(e)[:150])
 
 
 @bot.event
@@ -4035,6 +4172,8 @@ AR_CMDS = {
  "automod whitelist": ("استثناء", "استثناء رتبة او روم من الحماية"),
  "automod raid-off": ("ايقاف_الغارة", "ايقاف وضع الحماية من الغارات الان"),
  "automod raid-on": ("تشغيل_الغارة", "تشغيل وضع الحماية من الغارات يدويا"),
+ "translate": ("ترجم", "ترجمة نص عربي انجليزي"),
+ "auto-translate": ("ترجمة_تلقائية", "ترجمة تلقائية للروم"),
  "banned-words": ("كلمات_ممنوعة", "كلمات ممنوعة تمسح تلقائيا"),
  "link-filter": ("فلتر_الروابط", "منع الروابط مع دومينات مسموحة"),
  "perm-check": ("فحص_الصلاحيات", "فحص صلاحيات وترتيب رتبة البوت"),
@@ -4132,7 +4271,7 @@ AR_PARAMS = {
  "max_mentions": ("اقصى_منشنات", "اقصى عدد منشنات (0 يقفلها)"), "raid_joins": ("دخول_الغارة", "عدد الداخلين لاعتبارها غارة"),
  "raid_seconds": ("ثواني_الغارة", "خلال كام ثانية"), "raid_minutes": ("دقائق_الحماية", "مدة وضع الحماية بالدقائق"),
  "min_account_age_days": ("اقل_عمر_حساب", "اقل عمر حساب بالايام (0 يقفلها)"),
- "word": ("كلمة", "كلمة النداء"), "domain": ("الدومين", "الدومين مثل discord.gg"),
+ "word": ("كلمة", "كلمة النداء"), "domain": ("الدومين", "الدومين مثل discord.gg"), "lang": ("اللغة", "ar عربي او en انجليزي"),
  "trigger": ("الكلمة", "الكلمة اللي بيرد عليها"), "response": ("الرد", "الرد"), "image": ("الصورة", "رابط الصورة"),
  "thumbnail": ("الصورة_المصغرة", "رابط الصورة المصغرة"), "footer": ("التذييل", "نص التذييل"), "prize": ("الجائزة", "الجائزة"),
  "winners": ("عدد_الفائزين", "عدد الفائزين"), "required_role": ("الرتبة_المطلوبة", "لازم يكون معاه الرتبة دي"),
@@ -4153,7 +4292,7 @@ AR_CHOICES = {
  "heads": "صورة", "tails": "كتابة",
  "on": "الحماية", "spam": "سبام", "dup": "تكرار", "invites": "دعوات", "links": "روابط", "caps": "كابيتال", "raid": "غارات",
  "delete": "حذف فقط", "warn": "تحذير", "mute": "كتم", "kick": "طرد", "ban": "حظر", "off": "ايقاف",
- "allow": "سماح", "disallow": "الغاء_سماح", "reset": "رجوع للافتراضي", "enable": "تشغيل", "add": "اضافة", "remove": "حذف", "list": "عرض", "show": "اظهار", "set": "تعيين",
+ "ar": "عربي", "en": "انجليزي", "allow": "سماح", "disallow": "الغاء_سماح", "reset": "رجوع للافتراضي", "enable": "تشغيل", "add": "اضافة", "remove": "حذف", "list": "عرض", "show": "اظهار", "set": "تعيين",
  "grey": "رمادي", "blue": "ازرق", "green": "اخضر", "red": "احمر",
  "all": "اعادة سحب الكل", "one": "استبدال فائز",
  "messages": "رسائل", "members": "اعضاء", "roles": "رتب", "channels": "رومات", "voice": "صوت", "bans": "حظر",

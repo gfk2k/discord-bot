@@ -481,23 +481,6 @@ async def points(i: discord.Interaction, member: discord.Member = None):
     await i.response.send_message(tr(i.guild.id, f"💰 {m.mention} عنده **{r['total']}** نقطة.", f"💰 {m.mention} has **{r['total']}** points."))
 
 
-@tree.command(name="rank", description="Show your level rank card")
-@app_commands.guild_only()
-async def rank(i: discord.Interaction, member: discord.Member = None):
-    m = member or i.user
-    r = prow(i.guild.id, m.id)
-    lv = level_of(r["total"])
-    lo, hi = need_for(lv), need_for(lv + 1)
-    pos = db.execute("SELECT COUNT(*)+1 c FROM points WHERE guild=? AND total>?", (i.guild.id, r["total"])).fetchone()["c"]
-    em = discord.Embed(title=str(m), color=parse_color(r["color"]))
-    em.set_thumbnail(url=m.display_avatar.url)
-    em.add_field(name=tr(i.guild.id, "المستوى", "Level"), value=str(lv))
-    em.add_field(name=tr(i.guild.id, "الترتيب", "Rank"), value=f"#{pos}")
-    em.add_field(name=tr(i.guild.id, "النقاط", "Points"), value=str(r["total"]))
-    em.add_field(name=tr(i.guild.id, "التقدم", "Progress"), value=f"{bar((r['total']-lo)/(hi-lo))} {r['total']-lo}/{hi-lo}", inline=False)
-    await i.response.send_message(embed=em)
-
-
 @tree.command(name="rankcard", description="Customize your own rank card color")
 @app_commands.describe(color="Hex color like #39FF14")
 @app_commands.guild_only()
@@ -519,7 +502,7 @@ async def top(i: discord.Interaction, period: app_commands.Choice[str] = None):
     if not rows:
         return await i.response.send_message(tr(i.guild.id, "لسه مفيش نقاط.", "No points yet."), ephemeral=True)
     medals = ["🥇", "🥈", "🥉"] + ["▫️"] * 7
-    text = "\n".join(f"{medals[n]} <@{r['user']}> - **{r['p']}**" for n, r in enumerate(rows))
+    text = "\n".join(f"{medals[n]} <@{r['user']}> - **{r['p']}** XP" + (f" (LVL {level_of(r['p'])})" if col == "total" else "") for n, r in enumerate(rows))
     await i.response.send_message(embed=discord.Embed(title="🏆 " + tr(i.guild.id, "المتصدرين", "Leaderboard"), description=text, color=GREEN))
 
 
@@ -1175,6 +1158,270 @@ async def am_raid_on(i: discord.Interaction):
     await i.response.send_message(f"🚨 وضع الحماية شغال {c['raid_min']} دقيقة: أي عضو جديد هيتكتم. (يلزم تفعيل anti-raid)", ephemeral=True)
 
 
+# ================================================================ LEVELS UPGRADE
+try:
+    from PIL import Image, ImageDraw, ImageFont
+except Exception:
+    try:
+        import subprocess, sys
+        subprocess.run([sys.executable, "-m", "pip", "install", "--user", "-q", "pillow"], timeout=240)
+        from PIL import Image, ImageDraw, ImageFont
+    except Exception as _e:
+        Image = None
+        print("pillow unavailable", _e)
+
+LV_DEFAULT = {"on": True, "ch": 0, "msg": "🎉 {user} وصل للمستوى **{level}**!", "cd": 60, "min": 5, "max": 12,
+              "noxp_ch": [], "noxp_roles": [], "boost": 1.0, "boost_until": 0, "boost_roles": {}, "rewards": {}, "stack": True}
+
+
+def lv_cfg(gid):
+    c = dict(LV_DEFAULT)
+    c.update(get(gid, "levels", {}) or {})
+    return c
+
+
+def lv_save(gid, c):
+    put(gid, "levels", c)
+
+
+def lv_mult(m, c):
+    mult = 1.0
+    if c["boost_until"] > time.time():
+        mult *= c["boost"]
+    best = 1.0
+    for r in m.roles:
+        best = max(best, float(c["boost_roles"].get(str(r.id), 1.0)))
+    return mult * best
+
+
+async def lv_rewards(m: discord.Member, level, c):
+    rw = {int(k): v for k, v in c["rewards"].items() if int(k) <= level}
+    if not rw:
+        return
+    ids = [rw[k] for k in sorted(rw)]
+    give = ids if c["stack"] else ids[-1:]
+    for rid in give:
+        role = m.guild.get_role(rid)
+        if role and role not in m.roles:
+            try:
+                await m.add_roles(role, reason="level reward")
+            except discord.HTTPException:
+                pass
+    if not c["stack"]:
+        for rid in ids[:-1]:
+            role = m.guild.get_role(rid)
+            if role and role in m.roles:
+                try:
+                    await m.remove_roles(role, reason="level reward (replaced)")
+                except discord.HTTPException:
+                    pass
+
+
+async def grant_xp(m: discord.Message):
+    g = m.guild.id
+    c = lv_cfg(g)
+    if not c["on"] or not isinstance(m.author, discord.Member):
+        return
+    if m.channel.id in c["noxp_ch"] or any(r.id in c["noxp_roles"] for r in m.author.roles):
+        return
+    k = (g, m.author.id)
+    if time.time() - bot.cool.get(k, 0) < c["cd"]:
+        return
+    bot.cool[k] = time.time()
+    before = level_of(prow(g, m.author.id)["total"])
+    gain = max(1, int(random.randint(c["min"], c["max"]) * lv_mult(m.author, c)))
+    add_points(g, m.author.id, gain, msg=True)
+    after = level_of(prow(g, m.author.id)["total"])
+    if after > before:
+        await lv_rewards(m.author, after, c)
+        txt = c["msg"].replace("{user}", m.author.mention).replace("{level}", str(after)).replace("{name}", m.author.display_name)
+        ch = m.guild.get_channel(c["ch"]) if c["ch"] else m.channel
+        try:
+            await (ch or m.channel).send(txt)
+        except discord.HTTPException:
+            pass
+
+
+def ascii_name(s):
+    s = "".join(ch for ch in s if ord(ch) < 128).strip()
+    return s[:20] or "Member"
+
+
+async def make_card(m: discord.Member, r, lv, pos, color):
+    if Image is None:
+        return None
+    lo, hi = need_for(lv), need_for(lv + 1)
+    frac = max(0, min(1, (r["total"] - lo) / (hi - lo)))
+    W, H = 800, 240
+    img = Image.new("RGB", (W, H), (24, 20, 36))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle((10, 10, W - 10, H - 10), 24, fill=(36, 30, 54))
+    try:
+        async with aiohttp.ClientSession() as s:
+            async with s.get(str(m.display_avatar.replace(size=128, format="png").url)) as resp:
+                av = Image.open(io.BytesIO(await resp.read())).convert("RGB").resize((140, 140))
+        mask = Image.new("L", (140, 140), 0)
+        ImageDraw.Draw(mask).ellipse((0, 0, 139, 139), fill=255)
+        img.paste(av, (40, 50), mask)
+    except Exception:
+        pass
+    def F(n):
+        try:
+            return ImageFont.load_default(size=n)
+        except Exception:
+            return ImageFont.load_default()
+    d.text((210, 45), ascii_name(m.display_name), font=F(38), fill=(255, 255, 255))
+    d.text((210, 100), f"LEVEL {lv}", font=F(30), fill=color)
+    d.text((420, 100), f"RANK #{pos}", font=F(30), fill=(220, 220, 230))
+    d.rounded_rectangle((210, 160, 750, 190), 15, fill=(60, 54, 84))
+    if frac > 0:
+        d.rounded_rectangle((210, 160, 210 + int(540 * frac), 190), 15, fill=color)
+    d.text((210, 198), f"{r['total'] - lo} / {hi - lo} XP   (total {r['total']})", font=F(20), fill=(190, 190, 205))
+    buf = io.BytesIO()
+    img.save(buf, "PNG")
+    buf.seek(0)
+    return buf
+
+
+@tree.command(name="rank", description="Show your level rank card")
+@app_commands.guild_only()
+async def rank(i: discord.Interaction, member: discord.Member = None):
+    m = member or i.user
+    await i.response.defer()
+    r = prow(i.guild.id, m.id)
+    lv = level_of(r["total"])
+    lo, hi = need_for(lv), need_for(lv + 1)
+    pos = db.execute("SELECT COUNT(*)+1 c FROM points WHERE guild=? AND total>?", (i.guild.id, r["total"])).fetchone()["c"]
+    col = parse_color(r["color"], PURPLE)
+    try:
+        buf = await make_card(m, r, lv, pos, ((col >> 16) & 255, (col >> 8) & 255, col & 255))
+    except Exception as e:
+        print("card error", e)
+        buf = None
+    if buf:
+        return await i.followup.send(file=discord.File(buf, "rank.png"))
+    em = discord.Embed(title=str(m), color=col)
+    em.set_thumbnail(url=m.display_avatar.url)
+    em.add_field(name=tr(i.guild.id, "المستوى", "Level"), value=str(lv))
+    em.add_field(name=tr(i.guild.id, "الترتيب", "Rank"), value=f"#{pos}")
+    em.add_field(name=tr(i.guild.id, "النقاط", "XP"), value=str(r["total"]))
+    em.add_field(name=tr(i.guild.id, "التقدم", "Progress"), value=f"{bar((r['total']-lo)/(hi-lo))} {r['total']-lo}/{hi-lo}", inline=False)
+    await i.followup.send(embed=em)
+
+
+lvg = app_commands.Group(name="levels", description="Levels settings", default_permissions=discord.Permissions(manage_guild=True), guild_only=True)
+tree.add_command(lvg)
+
+
+@lvg.command(name="settings", description="Show levels settings")
+async def lv_settings(i: discord.Interaction):
+    c = lv_cfg(i.guild.id)
+    rw = "\n".join(f"المستوى {k}: <@&{v}>" for k, v in sorted(c["rewards"].items(), key=lambda x: int(x[0]))) or "-"
+    br = " ".join(f"<@&{k}> x{v}" for k, v in c["boost_roles"].items()) or "-"
+    gb = f"x{c['boost']} لحد <t:{int(c['boost_until'])}:R>" if c["boost_until"] > time.time() else "-"
+    e = discord.Embed(title="📈 Levels", color=PURPLE, description=(
+        f"الحالة: {'✅' if c['on'] else '❌'}\nXP لكل رسالة: {c['min']}-{c['max']} كل {c['cd']} ثانية\n"
+        f"روم الإعلان: {('<#%d>' % c['ch']) if c['ch'] else 'نفس الروم'}\nالرسالة: {c['msg']}\n"
+        f"تجميع الرتب: {'✅' if c['stack'] else '❌ (أعلى رتبة بس)'}\nبوست عام: {gb}\nبوست رتب: {br}\n\n**الجوايز**\n{rw}"))
+    await i.response.send_message(embed=e, ephemeral=True)
+
+
+@lvg.command(name="config", description="Change levels settings")
+@app_commands.describe(message="Use {user} {level} {name}", cooldown="seconds between XP gains", announce_channel="where level-ups are posted")
+async def lv_config(i: discord.Interaction, enabled: bool = None, message: str = None, cooldown: app_commands.Range[int, 5, 600] = None,
+                    min_xp: app_commands.Range[int, 1, 100] = None, max_xp: app_commands.Range[int, 1, 200] = None,
+                    announce_channel: discord.TextChannel = None, stack_rewards: bool = None):
+    c = lv_cfg(i.guild.id)
+    for k, v in (("on", enabled), ("msg", message), ("cd", cooldown), ("min", min_xp), ("max", max_xp), ("stack", stack_rewards)):
+        if v is not None:
+            c[k] = v
+    if announce_channel:
+        c["ch"] = announce_channel.id
+    if c["max"] < c["min"]:
+        c["max"] = c["min"]
+    lv_save(i.guild.id, c)
+    await i.response.send_message("✅", ephemeral=True)
+
+
+@lvg.command(name="reward-add", description="Give a role when a member reaches a level")
+async def lv_radd(i: discord.Interaction, level: app_commands.Range[int, 1, 500], role: discord.Role):
+    c = lv_cfg(i.guild.id)
+    c["rewards"][str(level)] = role.id
+    lv_save(i.guild.id, c)
+    await i.response.send_message(f"✅ المستوى {level} هيدي {role.mention}. تأكد إن رتبة البوت أعلى منها.", ephemeral=True)
+
+
+@lvg.command(name="reward-remove", description="Remove a level reward")
+async def lv_rrem(i: discord.Interaction, level: app_commands.Range[int, 1, 500]):
+    c = lv_cfg(i.guild.id)
+    c["rewards"].pop(str(level), None)
+    lv_save(i.guild.id, c)
+    await i.response.send_message("✅", ephemeral=True)
+
+
+@lvg.command(name="boost", description="Server-wide XP boost for a time")
+async def lv_boost(i: discord.Interaction, multiplier: app_commands.Range[float, 1.0, 10.0], minutes: app_commands.Range[int, 0, 10080]):
+    c = lv_cfg(i.guild.id)
+    c["boost"] = multiplier
+    c["boost_until"] = time.time() + minutes * 60 if minutes else 0
+    lv_save(i.guild.id, c)
+    await i.response.send_message(f"🚀 XP x{multiplier} لمدة {minutes} دقيقة." if minutes else "✅ البوست اتقفل.", ephemeral=False)
+
+
+@lvg.command(name="boost-role", description="Permanent XP multiplier for a role (1 removes it)")
+async def lv_brole(i: discord.Interaction, role: discord.Role, multiplier: app_commands.Range[float, 1.0, 10.0]):
+    c = lv_cfg(i.guild.id)
+    if multiplier <= 1:
+        c["boost_roles"].pop(str(role.id), None)
+    else:
+        c["boost_roles"][str(role.id)] = multiplier
+    lv_save(i.guild.id, c)
+    await i.response.send_message("✅", ephemeral=True)
+
+
+@lvg.command(name="noxp", description="Block XP in a channel or for a role")
+@app_commands.choices(mode=[app_commands.Choice(name="add", value="add"), app_commands.Choice(name="remove", value="remove")])
+async def lv_noxp(i: discord.Interaction, mode: app_commands.Choice[str], channel: discord.TextChannel = None, role: discord.Role = None):
+    c = lv_cfg(i.guild.id)
+    for obj, key in ((channel, "noxp_ch"), (role, "noxp_roles")):
+        if obj:
+            if mode.value == "add" and obj.id not in c[key]:
+                c[key].append(obj.id)
+            elif mode.value == "remove" and obj.id in c[key]:
+                c[key].remove(obj.id)
+    lv_save(i.guild.id, c)
+    await i.response.send_message("✅", ephemeral=True)
+
+
+@lvg.command(name="set-xp", description="Set a member's XP")
+async def lv_setxp(i: discord.Interaction, member: discord.Member, xp: app_commands.Range[int, 0, 100000000]):
+    prow(i.guild.id, member.id)
+    db.execute("UPDATE points SET total=? WHERE guild=? AND user=?", (xp, i.guild.id, member.id))
+    db.commit()
+    await lv_rewards(member, level_of(xp), lv_cfg(i.guild.id))
+    await i.response.send_message(f"✅ {member.mention} الآن {xp} XP (مستوى {level_of(xp)})", ephemeral=True)
+
+
+@lvg.command(name="reset", description="Reset a member's XP")
+async def lv_reset(i: discord.Interaction, member: discord.Member):
+    db.execute("UPDATE points SET total=0, week=0, month=0, msgs=0 WHERE guild=? AND user=?", (i.guild.id, member.id))
+    db.commit()
+    await i.response.send_message("✅", ephemeral=True)
+
+
+@lvg.command(name="sync-rewards", description="Give everyone the role rewards they already earned")
+async def lv_sync(i: discord.Interaction):
+    await i.response.defer(ephemeral=True)
+    c = lv_cfg(i.guild.id)
+    n = 0
+    for r in db.execute("SELECT user,total FROM points WHERE guild=?", (i.guild.id,)).fetchall():
+        m = i.guild.get_member(r["user"])
+        if m:
+            await lv_rewards(m, level_of(r["total"]), c)
+            n += 1
+    await i.followup.send(f"✅ راجعت {n} عضو.", ephemeral=True)
+
+
 # ================================================================ EVENTS
 @bot.event
 async def on_interaction(i: discord.Interaction):
@@ -1396,14 +1643,7 @@ async def on_message(m: discord.Message):
     row = db.execute("SELECT resp FROM autoresp WHERE guild=? AND trig=?", (g, m.content.lower().strip())).fetchone()
     if row:
         await m.reply(row["resp"], mention_author=False)
-    k = (g, m.author.id)
-    if time.time() - bot.cool.get(k, 0) >= 60:
-        bot.cool[k] = time.time()
-        before = level_of(prow(g, m.author.id)["total"])
-        add_points(g, m.author.id, random.randint(5, 12), msg=True)
-        after = level_of(prow(g, m.author.id)["total"])
-        if after > before:
-            await m.channel.send(tr(g, f"🎉 {m.author.mention} وصل للمستوى **{after}**!", f"🎉 {m.author.mention} reached level **{after}**!"))
+    await grant_xp(m)
 
 
 @bot.event

@@ -919,9 +919,51 @@ async def ai_reply(m: discord.Message):
     await m.reply(out, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
 
 
+# ---------------------------------------------------------------- DM auto-reply
+dm_seen = {}
+OWNER_NAME_FALLBACK = "Joy"
+
+def invite_url():
+    p = discord.Permissions(view_channel=True, send_messages=True, embed_links=True, read_message_history=True,
+                            add_reactions=True, manage_messages=True, manage_channels=True, manage_roles=True,
+                            kick_members=True, ban_members=True, moderate_members=True, attach_files=True,
+                            use_external_emojis=True, manage_nicknames=True)
+    return discord.utils.oauth_url(bot.user.id, permissions=p, scopes=("bot", "applications.commands"))
+
+async def dm_info(m: discord.Message):
+    if time.time() - dm_seen.get(m.author.id, 0) < 3600:
+        return
+    dm_seen[m.author.id] = time.time()
+    try:
+        info = await bot.application_info()
+        owner = info.owner.name if info.owner else OWNER_NAME_FALLBACK
+    except Exception:
+        owner = OWNER_NAME_FALLBACK
+    e = discord.Embed(title="أهلا بيك! أنا بوت السيرفر 👋", color=GREEN,
+        description=("بوت ديسكورد عربي ومجاني، بيدير السيرفر وبيرد عليك كمان بذكاء اصطناعي.\n\n"
+                     "**اللي أقدر أعمله:**\n"
+                     "• 🛡️ إدارة وحماية: حظر، طرد، تحذيرات، سجن، قفل القنوات\n"
+                     "• 🎉 ترحيب وجيف أواي ومستويات ونقاط ومتجر رتب\n"
+                     "• 🤖 رتبة تلقائية للأعضاء الجداد (/autorole) ورد تلقائي\n"
+                     "• 💬 دردشة بالذكاء الاصطناعي: اعمل منشن للبوت في أي شات واسأله أي حاجة\n\n"
+                     "اكتب `/` في السيرفر وشوف كل الأوامر."))
+    e.add_field(name="👑 صاحب البوت", value=owner, inline=True)
+    e.add_field(name="➕ ضيفني لسيرفرك", value="دوس على الزرار اللي تحت", inline=True)
+    e.set_footer(text="مجاني 24/7")
+    view = discord.ui.View()
+    view.add_item(discord.ui.Button(label="ضيف البوت لسيرفرك", style=discord.ButtonStyle.link, url=invite_url()))
+    try:
+        await m.channel.send(embed=e, view=view)
+    except discord.HTTPException:
+        pass
+
+
 @bot.event
 async def on_message(m: discord.Message):
-    if m.author.bot or not m.guild:
+    if m.author.bot:
+        return
+    if not m.guild:
+        await dm_info(m)
         return
     g = m.guild.id
     sid = get(g, "suggest")

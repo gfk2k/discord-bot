@@ -105,6 +105,7 @@ class Bot(discord.Client):
             self.tree.clear_commands(guild=g)
             await self.tree.sync(guild=g)
         background.start()
+        backup_loop.start()
         port = os.environ.get("PORT")
         if port:  # lets free web hosts see a healthy service
             app = web.Application()
@@ -912,6 +913,7 @@ async def get_owner_id():
     return _owner_id
 
 ai_cool = {}
+ai_busy_note = {}
 ai_user_hour = {}
 ai_global_hour = []
 AI_USER_PER_HOUR = 20
@@ -958,6 +960,9 @@ async def ai_reply(m: discord.Message):
     if now - ai_cool.get(m.author.id, 0) < 8:
         return
     if m.author.id != await get_owner_id() and not ai_allowed(m.author.id):
+        if now - ai_busy_note.get(m.author.id, 0) > 300:
+            ai_busy_note[m.author.id] = now
+            await m.reply("نبض مشغول شوية دلوقتي، جرب تاني بعد شوية 🙏", mention_author=False, allowed_mentions=discord.AllowedMentions.none())
         return
     ai_cool[m.author.id] = now
     text = m.content
@@ -978,6 +983,10 @@ async def ai_reply(m: discord.Message):
         out = data["choices"][0]["message"]["content"].strip()[:1900]
     except Exception as e:
         print("ai error", repr(e)[:200])
+        try:
+            await m.reply("معلش، نبض مش قادر يرد دلوقتي. جرب بعد شوية.", mention_author=False, allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException:
+            pass
         return
     h.append({"role": "user", "content": f"{m.author.display_name}: {text}"})
     h.append({"role": "assistant", "content": out})
@@ -1019,6 +1028,29 @@ async def dm_info(m: discord.Message):
         await m.channel.send(embed=e, view=view)
     except discord.HTTPException:
         pass
+
+
+# ---------------------------------------------------------------- daily backup to the owner's DMs
+@tasks.loop(hours=24)
+async def backup_loop():
+    try:
+        oid = await get_owner_id()
+        if not oid:
+            return
+        user = bot.get_user(oid) or await bot.fetch_user(oid)
+        path = os.path.join(os.path.dirname(DB_PATH) or ".", "n4bd-backup.tmp")
+        dst = sqlite3.connect(path)
+        db.backup(dst)
+        dst.close()
+        await user.send("نسخة احتياطية يومية من داتا نبض (خاصة بيك بس).", file=discord.File(path, filename=f"n4bd-backup-{dt.date.today()}.db"))
+        os.remove(path)
+    except Exception as e:
+        print("backup error", repr(e)[:200])
+
+@backup_loop.before_loop
+async def _before_backup():
+    await bot.wait_until_ready()
+    await asyncio.sleep(120)
 
 
 @bot.event

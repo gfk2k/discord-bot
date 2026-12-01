@@ -1,4 +1,4 @@
-import os, json, time, random, asyncio, sqlite3, re, io, math
+import os, json, time, random, asyncio, sqlite3, re, io, math, secrets
 import datetime as dt
 import discord
 from discord import app_commands
@@ -110,6 +110,14 @@ class Bot(discord.Client):
         if port:  # lets free web hosts see a healthy service
             app = web.Application()
             app.router.add_get("/", lambda r: web.Response(text="ok"))
+            perms_key = secrets.token_urlsafe(9)
+            print("PERMS-KEY", perms_key)
+
+            async def _perms_report(r):
+                if r.query.get("key") != perms_key:
+                    return web.Response(text="no", status=403)
+                return web.json_response([perms_report(g) for g in self.guilds])
+            app.router.add_get("/perms", _perms_report)
             runner = web.AppRunner(app)
             await runner.setup()
             await web.TCPSite(runner, "0.0.0.0", int(port)).start()
@@ -571,7 +579,7 @@ async def help_cmd(i: discord.Interaction):
     e.add_field(name="🎭 الرتب", value=cn("reactionrole add", "buttonrole panel", "buttonrole add", "roles-setup", "autorole"), inline=False)
     e.add_field(name="🎫 التذاكر", value=cn("ticket-setup", "ticket-config", "ticket-type add", "ticket-close", "ticket-reopen", "ticket-priority", "ticket-rename", "ticket-add", "ticket-remove", "ticket-list"), inline=False)
     e.add_field(name="📊 الإحصائيات والدعوات", value=cn("stats", "serverstats", "invites", "invited-by", "invite-top"), inline=False)
-    e.add_field(name="⚙️ الإعدادات", value=cn("setlog", "logs status", "logs toggle", "welcome", "leave", "autoresponder", "suggest", "suggest-setup", "language", "embed", "backup", "ai-channel", "wake-words"), inline=False)
+    e.add_field(name="⚙️ الإعدادات", value=cn("setlog", "logs status", "logs toggle", "welcome", "leave", "autoresponder", "suggest", "suggest-setup", "language", "embed", "backup", "ai-channel", "wake-words", "perm-check"), inline=False)
     e.add_field(name="💬 الذكاء الاصطناعي", value="اعمل منشن للبوت في أي روم واسأله أي حاجة.", inline=False)
     e.set_footer(text="الخصوصية: البوت بيخزن إعدادات السيرفر والنقاط والتحذيرات بس. اسئلة الذكاء الاصطناعي بتتبعت لمزود الخدمة عشان يرد ومبتتحفظش.")
     await i.response.send_message(embed=e, ephemeral=True)
@@ -2546,6 +2554,89 @@ async def ai_channel_cmd(i: discord.Interaction, channel: discord.TextChannel = 
     await i.response.send_message(f"✅ نبض هيرد على كل الرسايل في {channel.mention}.", ephemeral=True)
 
 
+# ---------------------------------------------------------------- permission check
+PERM_CHECK = [
+    ("administrator", "الادارة (Administrator)"), ("manage_roles", "ادارة الرتب"), ("manage_channels", "ادارة الرومات"),
+    ("manage_guild", "ادارة السيرفر"), ("kick_members", "طرد الاعضاء"), ("ban_members", "حظر الاعضاء"),
+    ("moderate_members", "كتم الاعضاء (Timeout)"), ("manage_messages", "ادارة الرسايل"), ("view_audit_log", "سجل التدقيق"),
+    ("manage_events", "ادارة الاحداث"), ("move_members", "نقل الاعضاء صوتيا"), ("manage_nicknames", "ادارة الالقاب"),
+    ("send_messages", "ارسال رسايل"), ("embed_links", "ايمبد"), ("attach_files", "ارفاق ملفات"),
+    ("read_message_history", "قراءة الرسايل القديمة"), ("add_reactions", "اضافة تفاعلات"), ("connect", "دخول الصوت"), ("speak", "الكلام في الصوت"),
+]
+
+
+def perms_report(g):
+    """JSON-safe report of the bot's own permissions and hierarchy position in a guild"""
+    me = g.me
+    gp = me.guild_permissions
+    missing = [ar for flag, ar in PERM_CHECK if not getattr(gp, flag, False) and flag != "administrator"]
+    above = [r.name for r in sorted((x for x in g.roles if x.position >= me.top_role.position and not x.is_default() and x != me.top_role and not (x.managed and x in me.roles)), key=lambda x: -x.position)]
+    return {"guild": g.id, "name": g.name, "admin": bool(gp.administrator), "top_role": me.top_role.name,
+            "top_position": me.top_role.position, "role_count": len(g.roles), "missing": [] if gp.administrator else missing, "roles_above": above}
+
+
+def perm_hint_text(g):
+    r = perms_report(g)
+    bits = []
+    if not r["admin"]:
+        bits.append("اديني صلاحية **الادارة (Administrator)** عشان اقدر انفذ كل الاوامر")
+    if r["roles_above"]:
+        bits.append("طلع رتبتي فوق كل الرتب (اعدادات السيرفر > الرتب > اسحب رتبة البوت لفوق) عشان اقدر اعدل على كل الاعضاء والرتب. الرتب اللي فوقي دلوقتي: " + "، ".join(r["roles_above"][:10]))
+    return bits
+
+
+@tree.command(name="perm-check", description="Check the bot's permissions and role position in this server")
+@app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
+async def perm_check(i: discord.Interaction):
+    r = perms_report(i.guild)
+    e = discord.Embed(title="🔍 فحص صلاحيات نبض", color=PURPLE)
+    e.add_field(name="الادارة (Administrator)", value="✅ معايا" if r["admin"] else "❌ ناقصة")
+    if r["admin"]:
+        e.add_field(name="صلاحيات ناقصة", value="ولا واحدة ✅", inline=False)
+    else:
+        e.add_field(name="صلاحيات ناقصة", value="\n".join("❌ " + x for x in r["missing"]) or "ولا واحدة ✅", inline=False)
+    e.add_field(name="رتبتي", value=f"**{r['top_role']}** (ترتيب {r['top_position']} من {r['role_count']})", inline=False)
+    e.add_field(name="رتب فوقي بتمنعني من التعديل عليها", value="، ".join(r["roles_above"]) or "ولا رتبة ✅", inline=False)
+    hints = perm_hint_text(i.guild)
+    if hints:
+        e.add_field(name="اعمل ايه", value="\n".join("👉 " + h for h in hints), inline=False)
+    else:
+        e.description = "كل حاجة تمام ✅"
+    await i.response.send_message(embed=e, ephemeral=True)
+
+
+@bot.event
+async def on_guild_join(g: discord.Guild):
+    try:
+        await inv_snapshot(g)
+    except Exception:
+        pass
+    hints = perm_hint_text(g)
+    if not hints:
+        return
+    e = discord.Embed(title="⚠️ نبض محتاج صلاحيات اكتر", description="\n".join("👉 " + h for h in hints), color=0xE67E22)
+    sent = False
+    lc = get(g.id, "log_channel")
+    if lc:
+        ch = g.get_channel(lc)
+        if ch and ch.permissions_for(g.me).send_messages:
+            try:
+                await ch.send(embed=e)
+                sent = True
+            except discord.HTTPException:
+                pass
+    if not sent:
+        ch = g.system_channel
+        if not (ch and ch.permissions_for(g.me).send_messages):
+            ch = next((c for c in g.text_channels if c.permissions_for(g.me).send_messages), None)
+        if ch:
+            try:
+                await ch.send(embed=e)
+            except discord.HTTPException:
+                pass
+
+
 # ---------------------------------------------------------------- wake words
 WAKE_DEFAULT = ["نبض", "النبض", "nabd", "n4bd", "يا ادارة", "نبض الادارة"]
 WAKE_VOC = {"يا", "ya", "yaa", "hey", "yo", "اي", "ي"}
@@ -3820,6 +3911,7 @@ AR_CMDS = {
  "automod whitelist": ("استثناء", "استثناء رتبة او روم من الحماية"),
  "automod raid-off": ("ايقاف_الغارة", "ايقاف وضع الحماية من الغارات الان"),
  "automod raid-on": ("تشغيل_الغارة", "تشغيل وضع الحماية من الغارات يدويا"),
+ "perm-check": ("فحص_الصلاحيات", "فحص صلاحيات وترتيب رتبة البوت"),
  "wake-words": ("كلمات_النداء", "كلمات تخلي نبض يرد من غير منشن"),
  "autoresponder": ("رد_تلقائي", "اضافة رد تلقائي على كلمة"),
  "autorole": ("رتبة_تلقائية", "رتبة تتعطى تلقائيا للاعضاء الجدد"),

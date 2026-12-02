@@ -131,7 +131,7 @@ class Bot(discord.Client):
                     return web.Response(status=204, headers=edu_hdrs)
                 if not AI_KEY:
                     return web.json_response({"error": "ai_unavailable"}, status=503, headers=edu_hdrs)
-                ip = r.remote or "?"
+                ip = r.headers.get("CF-Connecting-IP") or r.remote or "?"
                 now = time.time()
                 hits = [t for t in edu_hits.get(ip, []) if now - t < 300]
                 if len(hits) >= 15:

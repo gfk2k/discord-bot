@@ -119,6 +119,58 @@ class Bot(discord.Client):
                 return web.json_response({"db_bytes": os.path.getsize(DB_PATH) if os.path.exists(DB_PATH) else 0,
                                           "guilds": [perms_report(g) for g in self.guilds]})
             app.router.add_get("/perms", _perms_report)
+            EDU_CORS = "https://education-gpt.surge.sh"
+            edu_hdrs = {"Access-Control-Allow-Origin": EDU_CORS,
+                        "Access-Control-Allow-Headers": "Content-Type",
+                        "Access-Control-Allow-Methods": "POST, OPTIONS",
+                        "Vary": "Origin"}
+            edu_hits = {}
+
+            async def _edu_chat(r):
+                if r.method == "OPTIONS":
+                    return web.Response(status=204, headers=edu_hdrs)
+                if not AI_KEY:
+                    return web.json_response({"error": "ai_unavailable"}, status=503, headers=edu_hdrs)
+                ip = r.remote or "?"
+                now = time.time()
+                hits = [t for t in edu_hits.get(ip, []) if now - t < 300]
+                if len(hits) >= 15:
+                    edu_hits[ip] = hits
+                    return web.json_response({"error": "rate_limited"}, status=429, headers=edu_hdrs)
+                hits.append(now)
+                edu_hits[ip] = hits
+                if r.content_length and r.content_length > 65536:
+                    return web.json_response({"error": "too_large"}, status=413, headers=edu_hdrs)
+                try:
+                    body = await r.json()
+                except Exception:
+                    return web.json_response({"error": "bad_json"}, status=400, headers=edu_hdrs)
+                msgs = body.get("messages") if isinstance(body, dict) else None
+                if isinstance(msgs, list):
+                    msgs = [{"role": m["role"], "content": m["content"][:4000]}
+                            for m in msgs[-12:]
+                            if isinstance(m, dict) and m.get("role") in ("user", "assistant", "system") and isinstance(m.get("content"), str)]
+                else:
+                    prompt = str(body.get("prompt") or "")[:8000] if isinstance(body, dict) else ""
+                    passages = body.get("passages") if isinstance(body, dict) else None
+                    if isinstance(passages, list):
+                        ctx = "\n\n".join(str(p)[:3000] for p in passages[:6])[:9000]
+                        prompt = (prompt + "\n\nمقاطع من الكتاب:\n" + ctx) if ctx else prompt
+                    msgs = [{"role": "user", "content": prompt}] if prompt else []
+                if not msgs or sum(len(m["content"]) for m in msgs) > 16000:
+                    return web.json_response({"error": "bad_input"}, status=400, headers=edu_hdrs)
+                try:
+                    async with aiohttp.ClientSession() as ses:
+                        async with ses.post(AI_URL, json={"model": AI_MODEL, "messages": msgs, "max_tokens": 700},
+                                            headers={"Authorization": f"Bearer {AI_KEY}"}, timeout=aiohttp.ClientTimeout(total=40)) as resp:
+                            data = await resp.json()
+                    out = data["choices"][0]["message"]["content"].strip()[:4000]
+                    return web.json_response({"reply": out}, headers=edu_hdrs)
+                except Exception as e:
+                    print("edu chat error", repr(e)[:150])
+                    return web.json_response({"error": "ai_error"}, status=502, headers=edu_hdrs)
+
+            app.router.add_route("*", "/education-gpt/chat", _edu_chat)
             runner = web.AppRunner(app)
             await runner.setup()
             await web.TCPSite(runner, "0.0.0.0", int(port)).start()

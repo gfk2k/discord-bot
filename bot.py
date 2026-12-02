@@ -139,7 +139,7 @@ class Bot(discord.Client):
                     return web.json_response({"error": "rate_limited"}, status=429, headers=edu_hdrs)
                 hits.append(now)
                 edu_hits[ip] = hits
-                if r.content_length and r.content_length > 65536:
+                if r.content_length and r.content_length > 8 * 1024 * 1024:
                     return web.json_response({"error": "too_large"}, status=413, headers=edu_hdrs)
                 try:
                     body = await r.json()
@@ -159,6 +159,22 @@ class Bot(discord.Client):
                     msgs = [{"role": "user", "content": prompt}] if prompt else []
                 if not msgs or sum(len(m["content"]) for m in msgs) > 16000:
                     return web.json_response({"error": "bad_input"}, status=400, headers=edu_hdrs)
+                imgs = []
+                if isinstance(body, dict):
+                    raw = body.get("images") if isinstance(body.get("images"), list) else ([body["image"]] if body.get("image") else [])
+                    for im in raw[:3]:
+                        if not isinstance(im, str) or len(im) > 5_000_000:
+                            continue
+                        if im.startswith("data:image/"):
+                            imgs.append(im)
+                        else:
+                            imgs.append("data:image/jpeg;base64," + im)
+                if imgs:
+                    last = next((m for m in reversed(msgs) if m["role"] == "user"), None)
+                    if last is None:
+                        return web.json_response({"error": "bad_input"}, status=400, headers=edu_hdrs)
+                    last["content"] = [{"type": "text", "text": last["content"] or "ما المطلوب في هذه الصورة؟"}] + \
+                                      [{"type": "image_url", "image_url": {"url": u}} for u in imgs]
                 try:
                     async with aiohttp.ClientSession() as ses:
                         async with ses.post(AI_URL, json={"model": AI_MODEL, "messages": msgs, "max_tokens": 700},

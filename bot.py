@@ -1210,6 +1210,8 @@ async def open_ticket(i: discord.Interaction, type_id=0, subject="", kind="", ex
     tt = db.execute("SELECT * FROM ticket_types WHERE id=? AND guild=?", (type_id, g.id)).fetchone() if type_id else None
     role = g.get_role(get(g.id, "t_role") or 0)
     trole = g.get_role(tt["role"]) if tt and tt["role"] else None
+    if not role and not trole:
+        role = next((r for r in g.roles if r.name.lower() in ("・ꜱᴛᴀꜰꜰ", "staff", "ꜱᴛᴀꜰꜰ")), None)
     cat = g.get_channel((tt["category"] if tt and tt["category"] else get(g.id, "t_cat")) or 0)
     if not isinstance(cat, discord.CategoryChannel):
         cat = None

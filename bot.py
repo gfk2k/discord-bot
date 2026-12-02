@@ -1164,15 +1164,31 @@ async def ticket_setup(i: discord.Interaction, channel: discord.TextChannel = No
 
 
 class TicketModal(discord.ui.Modal):
-    def __init__(self, type_id=0):
+    def __init__(self, type_id=0, kind=""):
         super().__init__(title="تذكرة جديدة")
         self.type_id = type_id
-        self.subject = discord.ui.TextInput(label="موضوع التذكرة", style=discord.TextStyle.paragraph, required=False, max_length=400,
-                                            placeholder="اكتب مشكلتك باختصار")
-        self.add_item(self.subject)
+        self.kind = kind
+        self.desc = discord.ui.TextInput(label="اشرح طلبك", style=discord.TextStyle.paragraph, required=True, max_length=1000,
+                                         placeholder="اشرح اقتراحك أو شكواك بالتفصيل")
+        self.extra = discord.ui.TextInput(label="معلومات إضافية (اختياري)", style=discord.TextStyle.paragraph, required=False, max_length=400,
+                                          placeholder="أي تفاصيل تانية تحب تضيفها")
+        self.add_item(self.desc)
+        self.add_item(self.extra)
 
     async def on_submit(self, i: discord.Interaction):
-        await open_ticket(i, self.type_id, str(self.subject.value or ""))
+        await open_ticket(i, self.type_id, str(self.desc.value or ""), self.kind, str(self.extra.value or ""))
+
+
+class TicketKindView(discord.ui.View):
+    def __init__(self, type_id=0):
+        super().__init__(timeout=180)
+        self.type_id = type_id
+
+    @discord.ui.select(placeholder="اختار نوع التذكرة", options=[
+        discord.SelectOption(label="اقتراح", value="اقتراح", emoji="💡"),
+        discord.SelectOption(label="شكوى", value="شكوى", emoji="📩")])
+    async def kind_select(self, i: discord.Interaction, sel: discord.ui.Select):
+        await i.response.send_modal(TicketModal(self.type_id, sel.values[0]))
 
 
 class CloseModal(discord.ui.Modal):
@@ -1185,7 +1201,7 @@ class CloseModal(discord.ui.Modal):
         await do_close(i, str(self.reason.value or ""))
 
 
-async def open_ticket(i: discord.Interaction, type_id=0, subject=""):
+async def open_ticket(i: discord.Interaction, type_id=0, subject="", kind="", extra=""):
     g = i.guild
     mine = [r for r in db.execute("SELECT * FROM tickets WHERE guild=? AND user=? AND status='open'", (g.id, i.user.id)).fetchall() if g.get_channel(r["channel"])]
     limit = get(g.id, "t_max", 1)
@@ -1216,8 +1232,8 @@ async def open_ticket(i: discord.Interaction, type_id=0, subject=""):
     v = discord.ui.View(timeout=None)
     v.add_item(discord.ui.Button(label="استلام", emoji="🙋", style=discord.ButtonStyle.success, custom_id="ticket:claim"))
     v.add_item(discord.ui.Button(label="إغلاق", emoji="🔒", style=discord.ButtonStyle.danger, custom_id="ticket:close"))
-    kind = f"\n**النوع:** {(tt['emoji'] or '') + ' ' + tt['label']}" if tt else ""
-    em = t_embed(f"🎫 تذكرة #{num:04d}", fmt(brand_cfg(g.id, "ticket")["text2"], i.user) + f"{kind}\n**الموضوع:** {subject or '-'}\n\n"
+    kind_txt = kind or (((tt['emoji'] or '') + ' ' + tt['label']) if tt else "-")
+    em = t_embed(f"🎫 تذكرة #{num:04d}", fmt(brand_cfg(g.id, "ticket")["text2"], i.user) + f"\n**النوع:** {kind_txt}\n**الشرح:** {subject or '-'}\n**معلومات إضافية:** {extra or '-'}\n\n"
                  "• 🙋 **استلام**: للستاف\n• 🔒 **إغلاق**: يقفل التذكرة ويحفظ نسخة من المحادثة")
     em.set_footer(text="N4BD | نبض")
     pings = " ".join(x.mention for x in {role, trole} if x)
@@ -2522,7 +2538,7 @@ async def on_interaction(i: discord.Interaction):
         return
     try:
         if cid == "ticket:open":
-            await i.response.send_modal(TicketModal(0))
+            await i.response.send_message("اختار نوع التذكرة:", view=TicketKindView(0), ephemeral=True)
         elif cid == "ticket:type":
             await t_select(i)
         elif cid == "ticket:reopen":

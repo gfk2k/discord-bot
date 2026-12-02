@@ -4359,6 +4359,13 @@ async def dm_info(m: discord.Message):
 
 
 # ---------------------------------------------------------------- daily backup to the owner's DMs
+def _do_backup(path):
+    src = sqlite3.connect(DB_PATH)
+    dst = sqlite3.connect(path)
+    src.backup(dst)
+    dst.close()
+    src.close()
+
 @tasks.loop(hours=24)
 async def backup_loop():
     try:
@@ -4367,9 +4374,7 @@ async def backup_loop():
             return
         user = bot.get_user(oid) or await bot.fetch_user(oid)
         path = os.path.join(os.path.dirname(DB_PATH) or ".", "n4bd-backup.tmp")
-        dst = sqlite3.connect(path)
-        db.backup(dst)
-        dst.close()
+        await asyncio.to_thread(_do_backup, path)
         await user.send("نسخة احتياطية يومية من داتا نبض (خاصة بيك بس).", file=discord.File(path, filename=f"n4bd-backup-{dt.date.today()}.db"))
         os.remove(path)
     except Exception as e:

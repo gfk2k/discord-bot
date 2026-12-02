@@ -3401,6 +3401,24 @@ async def on_guild_join(g: discord.Guild):
         await inv_snapshot(g)
     except Exception:
         pass
+    ch = g.system_channel
+    if not (ch and ch.permissions_for(g.me).send_messages):
+        ch = next((c for c in g.text_channels if c.permissions_for(g.me).send_messages), None)
+    if ch:
+        try:
+            info = await bot.application_info()
+            owner = info.owner.name if info.owner else OWNER_NAME_FALLBACK
+        except Exception:
+            owner = OWNER_NAME_FALLBACK
+        e = discord.Embed(title="✅ تم تفعيل بوت نبض", color=PURPLE,
+            description="تم تفعيل بوت نبض، إذا واجهتك مشاكل تواصل مع ال Developer")
+        e.add_field(name="الـ Developer", value=owner, inline=True)
+        e.add_field(name="الأوامر", value="اكتب `/مساعدة` وشوف كل الأوامر", inline=True)
+        e.set_footer(text="N4BD | نبض")
+        try:
+            await ch.send(embed=e)
+        except discord.HTTPException:
+            pass
     hints = perm_hint_text(g)
     if not hints:
         return
@@ -3408,22 +3426,18 @@ async def on_guild_join(g: discord.Guild):
     sent = False
     lc = get(g.id, "log_channel")
     if lc:
-        ch = g.get_channel(lc)
-        if ch and ch.permissions_for(g.me).send_messages:
+        lch = g.get_channel(lc)
+        if lch and lch.permissions_for(g.me).send_messages:
             try:
-                await ch.send(embed=e)
+                await lch.send(embed=e)
                 sent = True
             except discord.HTTPException:
                 pass
-    if not sent:
-        ch = g.system_channel
-        if not (ch and ch.permissions_for(g.me).send_messages):
-            ch = next((c for c in g.text_channels if c.permissions_for(g.me).send_messages), None)
-        if ch:
-            try:
-                await ch.send(embed=e)
-            except discord.HTTPException:
-                pass
+    if not sent and ch:
+        try:
+            await ch.send(embed=e)
+        except discord.HTTPException:
+            pass
 
 
 # ---------------------------------------------------------------- wake words

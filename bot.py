@@ -572,7 +572,7 @@ def cn(*keys):
 async def help_cmd(i: discord.Interaction):
     e = discord.Embed(title="N4BD | نبض", color=PURPLE, description="**إدارة. مستويات. اقتصاد. ذكاء اصطناعي.**")
     e.add_field(name="🛡️ الإدارة", value=cn("ban", "unban", "kick", "mute", "unmute", "warn", "warnings", "jail", "unjail", "clear", "lock", "unlock", "lock-list", "case", "cases", "note", "tempbans", "modlog", "delwarn", "clearwarns"), inline=False)
-    e.add_field(name="🤖 الحماية", value=cn("automod setup", "automod status", "automod toggle", "automod set", "automod whitelist", "automod raid-on", "automod raid-off", "banned-words", "link-filter"), inline=False)
+    e.add_field(name="🤖 الحماية", value=cn("automod setup", "automod status", "automod toggle", "automod set", "automod whitelist", "automod raid-on", "automod raid-off", "banned-words", "link-filter", "shield"), inline=False)
     e.add_field(name="🏆 المستويات", value=cn("rank", "rankcard", "top", "levels settings", "levels config", "levels reward-add", "levels boost", "levels boost-role", "levels noxp", "levels set-xp"), inline=False)
     e.add_field(name="💰 النقاط والمتجر", value=cn("points", "transfer", "shop", "buy", "shop-add", "shop-remove"), inline=False)
     e.add_field(name="🪙 الاقتصاد والالعاب", value=cn("balance", "daily", "work", "coinflip", "slots", "dice", "rob", "richest", "inventory", "eco-give", "eco-take", "eco-reset"), inline=False)
@@ -1834,6 +1834,14 @@ async def am_punish(m: discord.Message, c, reason):
         await new_case(g, "automod", m.author.id, bot.user.id, f"{reason} | {done}")
     except Exception:
         pass
+    w = am_punish_wave.setdefault(g.id, [])
+    w.append(time.time())
+    w[:] = [x for x in w if time.time() - x < 60]
+    if len(w) >= 8 and not panic_state(g.id).get("on"):
+        try:
+            await shield_on(g, auto=True)
+        except Exception as e:
+            print("wave shield error", repr(e)[:150])
 
 
 async def automod(m: discord.Message) -> bool:
@@ -1906,6 +1914,10 @@ async def raid_check(m: discord.Member):
     am_joins[g.id] = j
     if len(j) >= c["raid_joins"] and am_raid_until.get(g.id, 0) < t:
         am_raid_until[g.id] = t + c["raid_min"] * 60
+        try:
+            await shield_on(g, auto=True)
+        except Exception as e:
+            print("auto shield error", repr(e)[:150])
         await send_log(g, log_embed("🚨 تم اكتشاف غارة", f"{len(j)} أعضاء دخلوا في {c['raid_secs']} ثانية. وضع الحماية شغال {c['raid_min']} دقيقة: أي حد جديد هيتكتم لحد ما الأدمن يراجع.\nلإيقافه: `/الحماية ايقاف_الغارة`", 0xFF3B3B))
     if am_raid_until.get(g.id, 0) > t:
         try:
@@ -2825,6 +2837,98 @@ async def tr_reaction(p: discord.RawReactionActionEvent):
             pass
 
 
+# ---------------------------------------------------------------- emergency shield (panic mode)
+def panic_state(gid):
+    return get(gid, "panic") or {}
+
+
+async def shield_on(g: discord.Guild, auto=False):
+    """Emergency mode: raise verification, pause invites, kick new joiners, and announce the emergency plan in every text channel. Chat keeps working normally (no channel locks, no slowmode). Previous settings are saved for shield_off. Returns summary text or None if already on."""
+    p = panic_state(g.id)
+    if p.get("on"):
+        return None
+    p = {"on": True, "since": now(), "auto": bool(auto), "kicked": 0}
+    errs = []
+    try:
+        p["prev_vl"] = g.verification_level.value
+        p["prev_inv"] = bool(g.invites_disabled)
+        await g.edit(verification_level=discord.VerificationLevel.high, invites_disabled=True, reason="درع الطوارئ")
+    except discord.HTTPException:
+        errs.append("التحقق/الدعوات")
+    ann = ("🚨 **خطة الطوارئ اتفعلت في السيرفر!**\n"
+           "فيه بلاغ عن هجوم او غارة محتملة. الدعوات متوقفة مؤقتا وأي عضو جديد هيتطرد لحد ما الادارة تطمن. الشات شغال عادي، متقلقش.")
+    sent = 0
+    for c in g.text_channels:
+        try:
+            await c.send(ann)
+            sent += 1
+        except discord.HTTPException:
+            errs.append(getattr(c, "name", str(c.id)))
+    put(g.id, "panic", p)
+    t = (f"🚨 **درع الطوارئ اتفعل {'تلقائيا بعد رصد هجوم' if auto else ''}!**\n"
+         f"مستوى التحقق اترفع، والدعوات متوقفة، وأي عضو جديد يدخل هيتطرد فورا. اتنشر اعلان الخطة في {sent} روم، والشات شغال عادي من غير قفل.\n"
+         f"لما الخطر يعدي: /درع_الطوارئ ايقاف يرجع كل حاجة زي ما كانت.")
+    try:
+        await send_log(g, log_embed("🚨 درع الطوارئ شغال", t + (("\nمشاكل في: " + "، ".join(errs[:8])) if errs else ""), 0xFF3B3B))
+    except Exception:
+        pass
+    return t + (("\n⚠️ مشاكل في: " + "، ".join(errs[:8])) if errs else "")
+
+
+async def shield_off(g: discord.Guild):
+    """Restore what shield_on changed and announce the end of the emergency in every text channel. Returns summary text or None if not on."""
+    p = panic_state(g.id)
+    if not p.get("on"):
+        return None
+    errs = []
+    try:
+        await g.edit(verification_level=discord.VerificationLevel(p.get("prev_vl", 0)), invites_disabled=bool(p.get("prev_inv", False)), reason="الغاء درع الطوارئ")
+    except discord.HTTPException:
+        errs.append("التحقق/الدعوات")
+    put(g.id, "panic", {})
+    t = f"✅ **درع الطوارئ اتقفل.** التحقق والدعوات رجعت زي ما كانت. اتطرد {p.get('kicked', 0)} عضو اثناء الهجوم."
+    ann = "✅ **خطة الطوارئ خلصت والسيرفر رجع طبيعي.** الدعوات شغالة تاني. شكرا لصبركم."
+    for c in g.text_channels:
+        try:
+            await c.send(ann)
+        except discord.HTTPException:
+            errs.append(getattr(c, "name", str(c.id)))
+    try:
+        await send_log(g, log_embed("✅ درع الطوارئ اتقفل", t + (("\nمشاكل في: " + "، ".join(errs[:8])) if errs else "")))
+    except Exception:
+        pass
+    return t + (("\n⚠️ مشاكل في: " + "، ".join(errs[:8])) if errs else "")
+
+
+@tree.command(name="shield", description="Emergency panic shield: lock the whole server down")
+@app_commands.choices(action=[app_commands.Choice(name=x, value=x) for x in ("enable", "off", "status")])
+@app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
+async def shield_cmd(i: discord.Interaction, action: app_commands.Choice[str]):
+    a = action.value
+    p = panic_state(i.guild.id)
+    if a == "status":
+        if not p.get("on"):
+            return await i.response.send_message("🛡️ الدرع مقفول. السيرفر شغال عادي.", ephemeral=True)
+        return await i.response.send_message(
+            f"🚨 الدرع **شغال** {'(اتفعل تلقائيا) ' if p.get('auto') else ''}من <t:{p.get('since', 0)}:R>. الدعوات متوقفة وأي عضو جديد بيتطرد. مطرودين لحد دلوقتي: {p.get('kicked', 0)}.",
+            ephemeral=True)
+    if a == "enable":
+        if p.get("on"):
+            return await i.response.send_message("🚨 الدرع شغال بالفعل. /درع_الطوارئ حالة للتفاصيل.", ephemeral=True)
+        await i.response.defer(ephemeral=True)
+        t = await shield_on(i.guild)
+        return await i.followup.send(t or "🚨 اتفعل.", ephemeral=True)
+    if not p.get("on"):
+        return await i.response.send_message("🛡️ الدرع مقفول أصلا.", ephemeral=True)
+    await i.response.defer(ephemeral=True)
+    t = await shield_off(i.guild)
+    await i.followup.send(t or "✅ اتقفل.", ephemeral=True)
+
+
+am_punish_wave = {}
+
+
 # ---------------------------------------------------------------- smart content filter
 FRANCO = str.maketrans({"2": "ا", "3": "ع", "5": "خ", "7": "ح", "8": "غ"})
 L33T = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "8": "b", "@": "a", "$": "s", "!": "i"})
@@ -3533,7 +3637,7 @@ async def ai_run_ext(m, member, plan):
     return t
 
 
-AI_CONFIRM_KEYS = {"ban", "kick", "unban", "clear", "eco-take", "eco-reset", "levels reset", "levels set-xp", "shop-remove", "ticket-type remove", "reactionrole remove",
+AI_CONFIRM_KEYS = {"ban", "kick", "unban", "clear", "eco-take", "eco-reset", "levels reset", "levels set-xp", "shop-remove", "ticket-type remove", "reactionrole remove", "shield",
                    "levels reward-remove", "delwarn", "clearwarns", "giveaway-end", "ticket-close"}
 AI_EXCLUDE = {"backup"}
 _ai_cat = []
@@ -3945,6 +4049,16 @@ async def on_message(m: discord.Message):
 
 @bot.event
 async def on_member_join(m: discord.Member):
+    _p = panic_state(m.guild.id)
+    if _p.get("on"):
+        try:
+            await m.kick(reason="درع الطوارئ شغال")
+            _p["kicked"] = _p.get("kicked", 0) + 1
+            put(m.guild.id, "panic", _p)
+            await send_log(m.guild, log_embed("🚨 الدرع طرد عضو جديد", f"{m} ({m.id}) عمر الحساب: <t:{int(m.created_at.timestamp())}:R>", 0xFF3B3B))
+        except discord.HTTPException:
+            pass
+        return
     await raid_check(m)
     try:
         await inv_track_join(m)
@@ -4305,6 +4419,7 @@ AR_CMDS = {
  "automod whitelist": ("استثناء", "استثناء رتبة او روم من الحماية"),
  "automod raid-off": ("ايقاف_الغارة", "ايقاف وضع الحماية من الغارات الان"),
  "automod raid-on": ("تشغيل_الغارة", "تشغيل وضع الحماية من الغارات يدويا"),
+ "shield": ("درع_الطوارئ", "درع طوارئ يحمي السيرفر من الغارات والهجمات من غير قفل الرومات"),
  "welcome-customize": ("ترحيب_تخصيص", "تخصيص صورة ونص الترحيب"),
  "ticket-customize": ("تذكرة_تخصيص", "تخصيص صورة ونص التذكرة"),
  "welcome-test": ("تجربة_الترحيب", "تجربة رسالة الترحيب"),
@@ -4429,7 +4544,7 @@ AR_CHOICES = {
  "heads": "صورة", "tails": "كتابة",
  "on": "الحماية", "spam": "سبام", "dup": "تكرار", "invites": "دعوات", "links": "روابط", "caps": "كابيتال", "raid": "غارات",
  "delete": "حذف فقط", "warn": "تحذير", "mute": "كتم", "kick": "طرد", "ban": "حظر", "off": "ايقاف",
- "preview": "معاينة", "ar": "عربي", "en": "انجليزي", "allow": "سماح", "disallow": "الغاء_سماح", "reset": "رجوع للافتراضي", "enable": "تشغيل", "add": "اضافة", "remove": "حذف", "list": "عرض", "show": "اظهار", "set": "تعيين",
+ "status": "حالة", "preview": "معاينة", "ar": "عربي", "en": "انجليزي", "allow": "سماح", "disallow": "الغاء_سماح", "reset": "رجوع للافتراضي", "enable": "تشغيل", "add": "اضافة", "remove": "حذف", "list": "عرض", "show": "اظهار", "set": "تعيين",
  "grey": "رمادي", "blue": "ازرق", "green": "اخضر", "red": "احمر",
  "all": "اعادة سحب الكل", "one": "استبدال فائز",
  "messages": "رسائل", "members": "اعضاء", "roles": "رتب", "channels": "رومات", "voice": "صوت", "bans": "حظر",

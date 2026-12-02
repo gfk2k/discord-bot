@@ -116,7 +116,8 @@ class Bot(discord.Client):
             async def _perms_report(r):
                 if r.query.get("key") != perms_key:
                     return web.Response(text="no", status=403)
-                return web.json_response([perms_report(g) for g in self.guilds])
+                return web.json_response({"db_bytes": os.path.getsize(DB_PATH) if os.path.exists(DB_PATH) else 0,
+                                          "guilds": [perms_report(g) for g in self.guilds]})
             app.router.add_get("/perms", _perms_report)
             runner = web.AppRunner(app)
             await runner.setup()
@@ -2952,7 +2953,9 @@ def perms_report(g):
     missing = [ar for flag, ar in PERM_CHECK if not getattr(gp, flag, False) and flag != "administrator"]
     above = [r.name for r in sorted((x for x in g.roles if x.position >= me.top_role.position and not x.is_default() and x != me.top_role and not (x.managed and x in me.roles)), key=lambda x: -x.position)]
     return {"guild": g.id, "name": g.name, "admin": bool(gp.administrator), "top_role": me.top_role.name,
-            "top_position": me.top_role.position, "role_count": len(g.roles), "missing": [] if gp.administrator else missing, "roles_above": above}
+            "top_position": me.top_role.position, "role_count": len(g.roles), "missing": [] if gp.administrator else missing, "roles_above": above,
+            "log_channel_set": bool(get(g.id, "log_channel")), "log_off": get(g.id, "log_off", []) or [],
+            "mod_log_set": bool(get(g.id, "mod_log")), "welcome_on": bool((get(g.id, "welcome") or {}).get("on"))}
 
 
 def perm_hint_text(g):

@@ -1713,11 +1713,13 @@ def fmt(text, member):
 
 
 @tree.command(name="welcome", description="Configure welcome messages")
-@app_commands.describe(message="Use {user} {name} {server} {count}", enabled="turn on/off")
+@app_commands.describe(message="Use {user} {name} {server} {count}", role="role given automatically to new members", enabled="turn on/off")
 @app_commands.default_permissions(manage_guild=True)
 @app_commands.guild_only()
-async def welcome(i: discord.Interaction, channel: discord.TextChannel, message: str = None, enabled: bool = True):
-    put(i.guild.id, "welcome", {"ch": channel.id, "msg": message or "أهلاً {user} في {server} 👋 أنت العضو رقم {count}", "on": enabled})
+async def welcome(i: discord.Interaction, channel: discord.TextChannel, message: str = None, role: discord.Role = None, enabled: bool = True):
+    w = get(i.guild.id, "welcome") or {}
+    cfg = {"ch": channel.id, "msg": message or w.get("msg") or "أهلاً {user} في {server} 👋 أنت العضو رقم {count}", "on": enabled, "role": role.id if role else w.get("role", 0)}
+    put(i.guild.id, "welcome", cfg)
     await i.response.send_message("✅", ephemeral=True)
 
 
@@ -4438,11 +4440,17 @@ async def on_member_join(m: discord.Member):
         except Exception as e:
             print("welcome brand error", repr(e)[:150])
             await ch.send(fmt(w["msg"], m))
-    if (arid := get(m.guild.id, "autorole")) and (arole := m.guild.get_role(arid)) and not m.bot:
-        try:
-            await m.add_roles(arole, reason="autorole")
-        except discord.HTTPException as e:
-            print("autorole error", e)
+    _auto_roles = []
+    if w and (wrid := w.get("role")):
+        _auto_roles.append(wrid)
+    if arid := get(m.guild.id, "autorole"):
+        _auto_roles.append(arid)
+    for _rid in dict.fromkeys(_auto_roles):
+        if (_role := m.guild.get_role(_rid)) and not m.bot:
+            try:
+                await m.add_roles(_role, reason="autorole")
+            except discord.HTTPException as e:
+                print("autorole error", e)
     await lg(m.guild, "members", log_embed("➕ عضو دخل", f"{m.mention} ({m})\nعمر الحساب: <t:{int(m.created_at.timestamp())}:R>"))
     j = db.execute("SELECT 1 FROM jails WHERE guild=? AND user=?", (m.guild.id, m.id)).fetchone()
     if j and (rid := get(m.guild.id, "jail_role")) and (role := m.guild.get_role(rid)):

@@ -126,10 +126,11 @@ class Bot(discord.Client):
                         "Vary": "Origin"}
             edu_hits = {}
 
+            EDU_SUSPENDED = True  # Gemini terms: no apps directed at under-18s; flip False to re-enable
             async def _edu_chat(r):
                 if r.method == "OPTIONS":
                     return web.Response(status=204, headers=edu_hdrs)
-                if not AI_KEY:
+                if EDU_SUSPENDED or not AI_KEY:
                     return web.json_response({"error": "ai_unavailable"}, status=503, headers=edu_hdrs)
                 ip = r.headers.get("CF-Connecting-IP") or r.remote or "?"
                 now = time.time()

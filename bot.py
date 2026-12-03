@@ -130,7 +130,7 @@ class Bot(discord.Client):
             async def _edu_chat(r):
                 if r.method == "OPTIONS":
                     return web.Response(status=204, headers=edu_hdrs)
-                if EDU_SUSPENDED or not AI_KEY:
+                if EDU_SUSPENDED or not GROQ_KEY:
                     return web.json_response({"error": "ai_unavailable"}, status=503, headers=edu_hdrs)
                 ip = r.headers.get("CF-Connecting-IP") or r.remote or "?"
                 now = time.time()
@@ -171,17 +171,21 @@ class Bot(discord.Client):
                         else:
                             imgs.append("data:image/jpeg;base64," + im)
                 if imgs:
-                    last = next((m for m in reversed(msgs) if m["role"] == "user"), None)
-                    if last is None:
-                        return web.json_response({"error": "bad_input"}, status=400, headers=edu_hdrs)
-                    last["content"] = [{"type": "text", "text": last["content"] or "ما المطلوب في هذه الصورة؟"}] + \
-                                      [{"type": "image_url", "image_url": {"url": u}} for u in imgs]
+                    return web.json_response({"error": "images_unsupported"}, status=400, headers=edu_hdrs)
                 try:
+                    out = None
                     async with aiohttp.ClientSession() as ses:
-                        async with ses.post(AI_URL, json={"model": AI_MODEL, "messages": msgs, "max_tokens": 700},
-                                            headers={"Authorization": f"Bearer {AI_KEY}"}, timeout=aiohttp.ClientTimeout(total=40)) as resp:
-                            data = await resp.json()
-                    out = data["choices"][0]["message"]["content"].strip()[:4000]
+                        for model in GROQ_MODELS:
+                            try:
+                                async with ses.post(GROQ_URL, json={"model": model, "messages": msgs, "max_tokens": 700},
+                                                    headers={"Authorization": f"Bearer {GROQ_KEY}"}, timeout=aiohttp.ClientTimeout(total=40)) as resp:
+                                    data = await resp.json()
+                                out = data["choices"][0]["message"]["content"].strip()[:4000]
+                                break
+                            except Exception as e:
+                                print("edu groq error", model, repr(e)[:150])
+                    if not out:
+                        return web.json_response({"error": "ai_error"}, status=502, headers=edu_hdrs)
                     return web.json_response({"reply": out}, headers=edu_hdrs)
                 except Exception as e:
                     print("edu chat error", repr(e)[:150])
@@ -2637,6 +2641,14 @@ async def on_interaction(i: discord.Interaction):
 
 # ---------------------------------------------------------------- AI chat (optional)
 import aiohttp
+GROQ_KEY = os.environ.get("GROQ_API_KEY")
+if not GROQ_KEY:
+    try:
+        GROQ_KEY = open(".groqkey", encoding="utf-8").read().strip() or None
+    except OSError:
+        GROQ_KEY = None
+GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+GROQ_MODELS = ("qwen/qwen3.8-27b", "openai/gpt-oss-120b")
 AI_KEY = os.environ.get("AI_API_KEY")
 if not AI_KEY:
     try:

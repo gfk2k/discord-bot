@@ -126,7 +126,7 @@ class Bot(discord.Client):
                         "Vary": "Origin"}
             edu_hits = {}
 
-            EDU_SUSPENDED = True  # Gemini terms: no apps directed at under-18s; flip False to re-enable
+            EDU_SUSPENDED = False  # on Groq: Services Agreement 6.3 permits apps directed at minors
             async def _edu_chat(r):
                 if r.method == "OPTIONS":
                     return web.Response(status=204, headers=edu_hdrs)
